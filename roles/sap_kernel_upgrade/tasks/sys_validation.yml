@@ -1,0 +1,109 @@
+############################################################
+# Task: Retrieve SYS kernel version from local instance
+############################################################
+#- name: Get SYS kernel
+#  shell: |
+#    source ~/.profile   # Load SAP environment variables
+#
+#    # Execute disp+work from SYS directory
+#    /usr/sap/{{ sap_sid_upper }}/SYS/exe/run/disp+work -version
+#
+#  register: sys_kernel            # Store SYS kernel version
+#  changed_when: false             # Read-only operation
+#
+#  become: true
+#  become_user: "{{ sap_adm_user }}"
+
+- name: Get ABAP SYS kernel
+  shell: |
+    source ~/.profile                 # Load SAP environment
+      /usr/sap/{{ sap_sid_upper }}/SYS/exe/run/disp+work -version
+  register: sys_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "abap"
+
+- name: Get java SYS kernel
+  shell: |
+    source ~/.profile                 # Load SAP environment
+      /usr/sap/{{ sap_sid_upper }}/SYS/exe/run/jstart -version
+  register: sys_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "java"
+
+- name: Get WD SYS kernel
+  shell: |
+    source ~/.profile                 # Load SAP environment
+      /usr/sap/{{ sap_sid_upper }}/SYS/exe/run/sapwebdisp -v
+  register: sys_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "wd"
+
+############################################################
+# Task: Display SYS kernel version
+############################################################
+- name: Show SYS kernel version output
+  debug:
+    var: sys_kernel               # Output SYS kernel version
+
+
+############################################################
+# Task Block: Synchronize kernel using sapcpe if mismatch
+############################################################
+- name: Run sapcpe if SYS kernel mismatch
+  when: 
+    - sys_kernel is defined
+    - sys_kernel.stdout is defined
+    - sys_kernel.stdout != central_kernel_version
+  block:
+
+    ########################################################
+    # Step 1: Identify SAP instance profile
+    ########################################################
+    - name: Get SAP profile (will only run if SYS kernel mismatch)
+      shell: |
+        # Locate instance profile file dynamically
+        ls /usr/sap/{{ sap_sid_upper }}/SYS/profile/{{ sap_sid_upper }}_*_{{ inventory_hostname }}
+      register: profile
+      changed_when: false
+
+
+    ########################################################
+    # Step 2: Execute sapcpe to sync kernel
+    ########################################################
+    - name: Run sapcpe (with SAP environment)
+      shell: |
+        source ~/.profile     # Load SAP environment
+        sapcpe pf={{ profile.stdout }}
+      register: sapcpe_result
+
+
+    ########################################################
+    # Step 3: Fail if sapcpe execution fails
+    ########################################################
+    - name: Fail if sapcpe failed
+      fail:
+        msg: "sapcpe execution failed on {{ inventory_hostname }}"
+      when: sapcpe_result.rc != 0
+
+
+    ########################################################
+    # Step 4: Display sapcpe execution result
+    ########################################################
+    - name: Show sapcpe execution result
+      debug:
+        var: sapcpe_result
+
+  become: true
+  become_user: "{{ sap_adm_user }}"

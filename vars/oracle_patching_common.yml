@@ -1,0 +1,43 @@
+---
+# =============================================================================
+# vars/oracle_patching_common.yml
+# =============================================================================
+# PLAY-LEVEL knobs for oracle_db_patching_playbook.yml, loaded via
+# `vars_files:` by every play in that playbook.
+#
+# SCOPE RULE (step D of the production readiness review)
+# ------------------------------------------------------
+# `vars_files` sits at precedence 13; role `defaults/` sits at precedence 1.
+# Anything named here therefore OVERRIDES the role default of the same name and
+# can never be overridden by inventory group_vars/host_vars (precedence 5/6).
+#
+# So this file may only contain values that the PLAY itself needs before any
+# role is loaded - i.e. things referenced in `hosts:`, `serial:`, or a play
+# task. Everything else belongs in roles/oracle_db_patching/defaults/main.yml
+# so that operators can set it per environment from inventory.
+#
+# Removed from this file in step D (they duplicated - and silently shadowed -
+# the identically named role defaults, with a DIFFERENT derivation, so the two
+# copies were guaranteed to drift):
+#     oracle_user, oracle_dba_group,
+#     oracle_patch_log_dir, oracle_patch_fetch_logs, oracle_patch_fetch_dest
+# They now live only in roles/oracle_db_patching/defaults/main.yml and resolve
+# to exactly the same values. Set them per environment in
+# inventory/<env>/group_vars/oracle_db.yml.
+# =============================================================================
+
+# -- Patch media staging ------------------------------------------------------
+# Referenced by a task in the "Oracle Database - Staging Prechecks" play, before
+# any role is loaded, so it must be a play var.
+patching_stage_dir: "/backup/stage/{{ oracle_patch_version }}"
+
+# -- Orchestration safety switches -------------------------------------------
+# Consumed by `serial:` on the offline CATSBP play. Play keywords are evaluated
+# before roles are loaded, so this cannot come from role defaults.
+# Keep at 1 so a primary and its Data Guard standby are never taken down
+# together.
+oracle_patching_serial: 1
+
+# NOTE: OEM blackout is handled by sap_stop.yml / sap_start.yml, and cluster
+# maintenance-mode is an OS/cluster task owned outside this playbook. Neither
+# is invoked from oracle_db_patching_playbook.yml.

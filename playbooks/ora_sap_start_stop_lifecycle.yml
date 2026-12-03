@@ -1,0 +1,57 @@
+---
+# Oracle database start/stop lifecycle.
+#
+# Extra vars:
+#   target_platform - platform segment of the inventory group name
+#   target_env      - dev | qa | prod
+#   target_sid      - the specific SID to target (no wildcard default)
+#   target_hosts    - inventory group / pattern for the DB hosts
+#   db_action       - start | stop
+#
+# oracle_db_start_stop_task owns the OEM blackout bracketing:
+#   db_action=stop  -> blackout START, then shutdown
+#   db_action=start -> startup, then blackout STOP
+
+- name: Guard - require explicit target selection and action
+  hosts: localhost
+  gather_facts: false
+  connection: local
+
+  tasks:
+    # target_hosts is the `hosts:` pattern of the plays below - assert it here.
+    - name: Refuse to run without explicit targeting/action vars
+      ansible.builtin.assert:
+        that:
+          - target_platform is defined
+          - target_env is defined
+          - target_sid is defined
+          - target_hosts is defined
+          - db_action is defined
+          - db_action in ['start', 'stop']
+        fail_msg: >-
+          target_platform, target_env, target_sid, target_hosts and db_action
+          (start|stop) must all be supplied as extra vars.
+        quiet: true
+
+- name: "Oracle database {{ db_action | upper }} - DB, listener and OEM blackout"
+  hosts: "{{ target_hosts }}"
+  gather_facts: true
+  # One DB host at a time: protects the redo stream on a Data Guard pair.
+  serial: "{{ oracle_db_serial | default(1) }}"
+
+  roles:
+    - role: oracle_db_start_stop_task
+      vars:
+        manage_oem_blackout: true
+
+- name: Healthcheck
+  hosts: "{{ target_hosts }}"
+  gather_facts: true
+
+  roles:
+    # Post-start validation, Oracle only.
+    - role: db_healthcheck
+      when: >-
+        (db_action == "start" or db_action == "stop") and
+        sap_db_type is defined and
+        sap_db_type | lower == 'oracle'

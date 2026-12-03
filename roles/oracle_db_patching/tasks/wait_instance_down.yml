@@ -1,0 +1,37 @@
+---
+# =============================================================================
+# roles/oracle_db_patching/tasks/wait_instance_down.yml
+# =============================================================================
+# M3 (deduplication): the "poll until PMON has gone" block existed verbatim in
+# oracle_run_catsbp.yml and rollback_home.yml. Both phases depend on the
+# instance being genuinely down before they touch ORACLE_HOME or /etc/oratab,
+# so the wait must behave identically in both.
+#
+# Include with:
+#   - name: Wait for the instance to be down
+#     ansible.builtin.include_tasks: wait_instance_down.yml
+#     vars:
+#       instance_down_sid: "{{ oracle_catsbp_sid }}"
+#
+# Optional overrides: instance_down_retries (12), instance_down_delay (10)
+# -> 2 minutes by default, then the task fails and the caller's rescue runs.
+#
+# `|| true` keeps rc at 0 so `until` (not failed_when) drives the retry loop.
+# =============================================================================
+
+- name: "Confirm no pmon process is left for {{ instance_down_sid }}"
+  # RULE: keep the first character bracketed - `pgrep -f` matches the command
+  # line of the bash wrapper running this task, so the unbracketed pattern never
+  # returns empty and this `until` loop could never succeed.
+  ansible.builtin.shell: |
+    set -o pipefail
+    pgrep -f "[o]ra_pmon_{{ instance_down_sid }}" || true
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  register: instance_down_check
+  changed_when: false
+  retries: "{{ instance_down_retries | default(12) | int }}"
+  delay: "{{ instance_down_delay | default(10) | int }}"
+  until: instance_down_check.stdout | trim | length == 0

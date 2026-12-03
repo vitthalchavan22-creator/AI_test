@@ -1,0 +1,1373 @@
+---
+# =============================================================================
+# Role      : oracle_db_patching
+# Tasks file: oracle_run_catsbp.yml
+# =============================================================================
+# Purpose
+#   OFFLINE post-patching step for SAP on Oracle. After the Gold Image / SBP
+#   binaries and MOPatch are in place (install_gold_image.yml), this file
+#   performs the database-side work that actually activates the patch.
+#
+# Flow (the numbering matches the change request)
+#    1.  softlink   - <ORACLE_BASE>/19 -> new ORACLE_HOME, dr hosts FIRST,
+#                     then primary hosts
+#    2.  shutdown   - listener + instance from the CURRENT home, skipped when
+#                     both are already stopped (shared shutdown_db.yml)
+#    3.  oratab     - repoint <SID> to the new ORACLE_HOME
+#   3b.  oop config - copy spfile/pfile/password file, network/admin AND the
+#                     encryption wallet from the old home into the new one
+#                     (both primary and dr)
+#    5.  startup    - open the instance from the NEW home        (primary only)
+#    6.  catsbp     - restore oradism as root, start listener, then run
+#                     <NEW_HOME>/sapbundle/catsbp                (primary only)
+#         + datapatch - Oracle RU SQL rollout                    (primary only)
+#    7.  restart    - primary back to NORMAL/OPEN, dr to MOUNT   (both)
+#    8.  utlrp      - recompile invalid objects                  (primary only)
+#    9.  verify     - both roles; dr never runs or displays
+#                     dba_registry / dba_registry_sqlpatch /
+#                     invalid-objects-by-owner-type
+#   11.  summary    - both roles, same gating as step 9
+#   12.  stop       - stop DB + listener on both roles, then the playbook
+#                     hands off to sap_start.yml (owned by another team -
+#                     referenced only, never edited here)
+#
+# CDB/PDB handling has been removed from this project - these are single
+# (non-multitenant) SAP databases, so there is no ALTER PLUGGABLE DATABASE
+# anywhere in the role any more.
+#
+# catsbp.sql has been removed as well: the SAP Bundle Patch is now driven by
+# the <NEW_HOME>/sapbundle/catsbp binary, not by a rendered SQL wrapper.
+#
+# Out-of-place model
+#   ORACLE_HOME = /oracle/<SID>/<oracle_patch_version> (oracle_target_home).
+#   The old home is left untouched and remains the fallback: to roll back,
+#   point /etc/oratab and the dotfiles back at it and restart.
+#
+# Invoked from oracle_db_patching_playbook.yml:
+#     ansible.builtin.include_role:
+#       name: oracle_db_patching
+#       tasks_from: oracle_run_catsbp.yml
+#     when: patching_step == 'run_catsbp'
+#
+# Requires from the calling play
+#   sap_sid               : SAP SID (play sets it from target_sid)
+#   oracle_patch_version  : target Oracle version, e.g. 19.21.0.0
+#   change_number         : change record, stamped into the marker + logs
+#   gather_facts: true    : ansible_env.PATH / ansible_date_time are used
+#   database_role         : primary | standby, mapped from sap_db_role by
+#                           PHASE 0 of the playbook (fallback below)
+#
+# Tunables: roles/oracle_db_patching/defaults/main.yml (oracle_catsbp_*)
+#
+# Idempotency
+#   A marker file <ORACLE_HOME>/catsbpFinished_<version>.dat is written only
+#   after verification passes. A re-run with the marker present is a no-op
+#   (no shutdown, no downtime) unless oracle_catsbp_force=true is passed.
+#
+# Failure behaviour (confirmed decision)
+#   There is NO rescue block. A failure stops the play immediately and leaves
+#   the database exactly as it is for the DBA to inspect - no best-effort
+#   restart, no automatic retry. The always: section still collects and
+#   fetches the logs, and no completion marker is written, so a corrected
+#   re-run starts from the beginning.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 0. Input validation and context
+# -----------------------------------------------------------------------------
+- name: "CATSBP | Validate required variables"
+  ansible.builtin.assert:
+    that:
+      - sap_sid is defined and (sap_sid | trim | length == 3)
+      - oracle_patch_version is defined
+      - oracle_patch_version | string is match('^[0-9]+(\.[0-9]+){1,4}$')
+      - change_number is defined and (change_number | string | trim | length > 0)
+      - ansible_env is defined
+    fail_msg: >-
+      oracle_run_catsbp.yml requires sap_sid (3 chars), a dotted numeric
+      oracle_patch_version, change_number, and a play with gather_facts: true.
+    success_msg: "CATSBP input variables validated."
+    quiet: true
+
+# PHASE 0 of the playbook maps sap_db_role (primary/dr) onto database_role
+# (primary/standby) for every target host. This fallback keeps the role usable
+# when it is included from a play that did not do the mapping.
+- name: "CATSBP | Normalise the database role for gating"
+  ansible.builtin.set_fact:
+    database_role: >-
+      {{ 'standby'
+         if (sap_db_role | default('primary') | lower) in ['dr', 'standby']
+         else 'primary' }}
+  when: database_role is not defined
+
+- name: "CATSBP | Resolve Oracle environment for {{ sap_sid | upper }}"
+  ansible.builtin.set_fact:
+    oracle_catsbp_sid: "{{ sap_sid | upper }}"
+    oracle_catsbp_home: "{{ oracle_target_home }}"
+    oracle_catsbp_marker_path: "{{ oracle_target_home }}/catsbpFinished_{{ oracle_patch_version }}.dat"
+    oracle_catsbp_ts: "{{ ansible_date_time.iso8601_basic_short | default(lookup('pipe', 'date +%Y%m%dT%H%M%S')) }}"
+    # Final state this host must reach in step 7: primary OPEN, dr MOUNT.
+    oracle_catsbp_target_state: "{{ 'OPEN' if database_role == 'primary' else 'MOUNT' }}"
+    oracle_catsbp_env:
+      ORACLE_SID: "{{ sap_sid | upper }}"
+      ORACLE_HOME: "{{ oracle_target_home }}"
+      ORACLE_BASE: "{{ oracle_base_path }}"
+      TNS_ADMIN: "{{ oracle_tns_admin | default(oracle_target_home ~ '/network/admin') }}"
+      LD_LIBRARY_PATH: "{{ oracle_target_home }}/lib"
+      PATH: "{{ oracle_target_home }}/bin:{{ oracle_target_home }}/OPatch:{{ ansible_env.PATH }}"
+
+# -----------------------------------------------------------------------------
+# 1. Idempotency gate
+# -----------------------------------------------------------------------------
+- name: "CATSBP | Check completion marker for {{ oracle_patch_version }}"
+  ansible.builtin.stat:
+    path: "{{ oracle_catsbp_marker_path }}"
+  register: oracle_catsbp_marker
+  check_mode: false
+
+- name: "CATSBP | Report already-completed run and skip"
+  ansible.builtin.debug:
+    msg: >-
+      CATSBP for Oracle {{ oracle_patch_version }} already completed on
+      {{ inventory_hostname }} ({{ oracle_catsbp_marker_path }} exists).
+      Nothing to do. Pass -e oracle_catsbp_force=true to re-run.
+  when:
+    - oracle_catsbp_marker.stat.exists
+    - not (oracle_catsbp_force | bool)
+
+# =============================================================================
+# MAIN BLOCK - only entered when the patch has not been applied yet
+# =============================================================================
+# H6: --check contract for the downtime phases. A half-executed catsbp is
+# worse than none, and the steps after the shutdown all depend on files the
+# previous steps create, so check mode reports the plan and touches nothing.
+# Use patching_step=precheck for a real dry-run validation.
+- name: "CATSBP | Check mode - report the plan and make no changes"
+  ansible.builtin.debug:
+    msg:
+      - "CHECK MODE - nothing will be changed on {{ inventory_hostname }}."
+      - "Role: {{ database_role }} (target state {{ oracle_catsbp_target_state }})"
+      - "Would {{ 'SKIP (marker present)' if oracle_catsbp_marker.stat.exists and not (oracle_catsbp_force | bool) else 'EXECUTE' }} the catsbp phase:"
+      - "  1. softlink {{ oracle_catsbp_softlink_dest }} -> {{ oracle_catsbp_home }} (dr hosts first)"
+      - "  2. stop listener + instance from {{ oracle_catsbp_current_home | default('the oratab home') }}"
+      - "  3. repoint /etc/oratab to {{ oracle_catsbp_home }}"
+      - "  3b. copy instance config + wallet into {{ oracle_catsbp_home }}"
+      - "  5. STARTUP from the new home (primary only)"
+      - "  6. restore oradism as root, then {{ oracle_catsbp_driver }} (primary only)"
+      - "  7. restart to {{ oracle_catsbp_target_state }}"
+      - "  8. utlrp (primary only) -> 9. verify -> 11. summary"
+      - "  12. stop DB + listener, then sap_start.yml takes over"
+  when: ansible_check_mode
+
+- name: "CATSBP | Execute post-patching steps"
+  when:
+    - (not oracle_catsbp_marker.stat.exists) or (oracle_catsbp_force | bool)
+    - not ansible_check_mode
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  environment: "{{ oracle_catsbp_env }}"
+  vars:
+    catsbp_log: "{{ oracle_patch_log_dir }}/catsbp_{{ oracle_catsbp_sid }}_{{ oracle_patch_version }}_{{ oracle_catsbp_ts }}.log"
+    datapatch_log: "{{ oracle_patch_log_dir }}/datapatch_{{ oracle_catsbp_sid }}_{{ oracle_patch_version }}_{{ oracle_catsbp_ts }}.log"
+    utlrp_log: "{{ oracle_patch_log_dir }}/utlrp_{{ oracle_catsbp_sid }}_{{ oracle_patch_version }}_{{ oracle_catsbp_ts }}.log"
+    verify_log: "{{ oracle_patch_log_dir }}/catsbp_verify_{{ oracle_catsbp_sid }}_{{ oracle_patch_version }}_{{ oracle_catsbp_ts }}.log"
+    verify_sql: "{{ oracle_patch_log_dir }}/verify_catsbp_{{ oracle_catsbp_sid }}_{{ oracle_catsbp_ts }}.sql"
+
+  block:
+    # -------------------------------------------------------------------------
+    # 0b. Preflight
+    # -------------------------------------------------------------------------
+    # M3: shared with db_postcheck.yml and rollback_home.yml
+    - name: "CATSBP | Ensure patch log directory exists"
+      ansible.builtin.include_tasks: prepare_logdir.yml
+
+    - name: "CATSBP | Stat required binaries and scripts in the new ORACLE_HOME"
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ oracle_catsbp_home }}/bin/sqlplus"
+        - "{{ oracle_catsbp_home }}/bin/lsnrctl"
+        - "{{ oracle_catsbp_home }}/OPatch/datapatch"
+        - "{{ oracle_catsbp_driver }}"
+      register: oracle_catsbp_paths
+      changed_when: false
+
+    - name: "CATSBP | Assert the new ORACLE_HOME is complete"
+      ansible.builtin.assert:
+        that:
+          - oracle_catsbp_paths.results[0].stat.exists
+          - oracle_catsbp_paths.results[1].stat.exists
+          - oracle_catsbp_paths.results[2].stat.exists or not (oracle_catsbp_run_datapatch | bool)
+          # The sapbundle/catsbp driver only has to exist where it is run.
+          - oracle_catsbp_paths.results[3].stat.exists
+            or database_role != 'primary'
+            or not (oracle_catsbp_run_driver | bool)
+        fail_msg: >-
+          New ORACLE_HOME {{ oracle_catsbp_home }} is incomplete on
+          {{ inventory_hostname }}. Missing:
+          {{ oracle_catsbp_paths.results | rejectattr('stat.exists') | map(attribute='item') | list | join(', ') }}.
+          Run patching_step=install_gold_image first.
+        success_msg: "New ORACLE_HOME {{ oracle_catsbp_home }} verified."
+        quiet: true
+
+    - name: "CATSBP | Assert free space in {{ oracle_base_path }} before catsbp"
+      ansible.builtin.shell: |
+        set -o pipefail
+        df -Pk {{ oracle_base_path | quote }} | awk 'NR==2 {print $4}'
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_free_kb
+      changed_when: false
+
+    - name: "CATSBP | Fail when free space is below {{ oracle_catsbp_min_free_gb }}GB"
+      ansible.builtin.assert:
+        that:
+          - (oracle_catsbp_free_kb.stdout | trim | int) > (oracle_catsbp_min_free_gb | int * 1024 * 1024)
+        fail_msg: >-
+          Only {{ ((oracle_catsbp_free_kb.stdout | trim | int) / 1048576) | round(1) }}GB free on
+          {{ oracle_base_path }} - catsbp/datapatch needs at least
+          {{ oracle_catsbp_min_free_gb }}GB (SYSTEM/SYSAUX growth + logs).
+        success_msg: "Free space OK for catsbp."
+        quiet: true
+
+    # - name: "CATSBP | Detect the ORACLE_HOME currently registered in /etc/oratab"
+    #   ansible.builtin.shell: |
+    #     set -o pipefail
+    #     awk -F: -v sid="{{ oracle_catsbp_sid }}" '$1 == sid {print $2; exit}' /etc/oratab
+    #   args:
+    #     executable: /bin/bash
+    #   register: oracle_catsbp_current_home_raw
+    #   changed_when: false
+    #   failed_when: false
+
+    - name: "CATSBP | Record the current (pre-patch) ORACLE_HOME"
+      ansible.builtin.set_fact:
+        oracle_catsbp_current_home: "{{ oracle_catsbp_current_home_raw.stdout | trim | default(oracle_catsbp_home, true) }}"
+
+    - name: "CATSBP | Show the home switch that is about to happen"
+      ansible.builtin.debug:
+        msg:
+          - "SID              : {{ oracle_catsbp_sid }}"
+          - "Database role    : {{ database_role }}"
+          - "Change           : {{ change_number }}"
+          - "Current HOME     : {{ oracle_catsbp_current_home | default('unknown (oratab entry missing)') }}"
+          - "New HOME         : {{ oracle_catsbp_home }}"
+          - "Target state     : {{ oracle_catsbp_target_state }}"
+          - "catsbp driver    : {{ oracle_catsbp_driver if (oracle_catsbp_run_driver | bool and database_role == 'primary') else 'skipped' }}"
+          - "datapatch        : {{ oracle_catsbp_run_datapatch | bool and database_role == 'primary' }}"
+          - "utlrp            : {{ oracle_catsbp_run_utlrp | bool and database_role == 'primary' }}"
+
+    # -------------------------------------------------------------------------
+    # 0c. Encryption wallet - queried while the instance is still UP
+    # -------------------------------------------------------------------------
+    # v$encryption_wallet can only be read from a running (or at least mounted)
+    # instance, so the wallet has to be inspected BEFORE the step 2 shutdown.
+    # The out-of-place copy in step 3b consumes wallet_directory_path from
+    # here. The precheck phase is a separate playbook run and set_fact is not
+    # cached, so this phase must query it again itself. Runs on both roles.
+    - name: "CATSBP | Check the Oracle encryption wallet before shutting down"
+      ansible.builtin.include_tasks: db_wallet.yml
+      vars:
+        oracle_wallet_env: "{{ oracle_catsbp_env }}"
+
+    # -------------------------------------------------------------------------
+    # 1. ORACLE_HOME softlink - dr hosts FIRST, then primary hosts
+    # -------------------------------------------------------------------------
+    # The play runs serial: 1 (a primary and its standby must never go through
+    # catsbp concurrently), so two plain when-gated tasks could NOT enforce
+    # "standby before primary" - each host runs the whole file on its own, in
+    # inventory order. Confirmed approach: a standby-first host loop inside the
+    # play. Each task walks every host in the play by delegation, dr first and
+    # primary second, so the ordering holds no matter which host's batch is
+    # executing. `file: state=link` is idempotent, so a later batch repeating
+    # the loop is a no-op - and that repetition is deliberate: it means a
+    # partial re-run still links a host whose own batch previously failed.
+    #
+    # Paths are SID-derived and identical on every host in the group, so
+    # evaluating them in the controlling host's context is safe.
+    #
+    # SAFETY: force: true would happily replace a real directory. On a
+    # landscape where <ORACLE_BASE>/19 IS the running ORACLE_HOME rather than a
+    # link, that would destroy the fallback home, so the destination is checked
+    # on every host first and the play stops with a clear message instead.
+    # NOTE on the two legitimate layouts:
+    #   a) <ORACLE_BASE>/19 is already a SYMLINK, and /etc/oratab points at it.
+    #      That is the normal SAP out-of-place layout and exactly what this step
+    #      exists to repoint - it must NOT be treated as an error even though
+    #      the link path then equals oracle_catsbp_current_home.
+    #   b) <ORACLE_BASE>/19 is a REAL directory (it IS the old home). Replacing
+    #      it with a symlink would destroy the rollback target, so the play
+    #      stops unless the operator opts in to moving it aside.
+    - name: "CATSBP | Assert the softlink destination is not the new ORACLE_HOME"
+      ansible.builtin.assert:
+        that:
+          - oracle_catsbp_softlink_dest != oracle_catsbp_home
+        fail_msg: >-
+          oracle_catsbp_softlink_dest ({{ oracle_catsbp_softlink_dest }}) is the
+          same path as the new ORACLE_HOME on {{ inventory_hostname }} - the link
+          would point at itself. Set oracle_catsbp_softlink_dest to a dedicated
+          path or disable the step with oracle_catsbp_manage_softlink=false.
+        success_msg: "Softlink destination {{ oracle_catsbp_softlink_dest }} is safe to manage."
+        quiet: true
+      when: oracle_catsbp_manage_softlink | bool
+
+    - name: "CATSBP | Stat the softlink destination on every host in the play"
+      ansible.builtin.stat:
+        path: "{{ oracle_catsbp_softlink_dest }}"
+      delegate_to: "{{ item }}"
+      loop: "{{ ansible_play_hosts_all }}"
+      loop_control:
+        label: "{{ item }}"
+      register: oracle_catsbp_softlink_stat
+      changed_when: false
+      when: oracle_catsbp_manage_softlink | bool
+
+    - name: "CATSBP | Move a real directory aside before linking (opt-in)"
+      ansible.builtin.command:
+        cmd: >-
+          mv {{ oracle_catsbp_softlink_dest }}
+             {{ oracle_catsbp_softlink_dest }}_pre_{{ oracle_catsbp_ts }}
+        removes: "{{ oracle_catsbp_softlink_dest }}"
+      delegate_to: "{{ item }}"
+      loop: "{{ oracle_catsbp_softlink_blockers }}"
+      loop_control:
+        label: "{{ item }}"
+      become: true
+      become_user: root
+      vars:
+        oracle_catsbp_softlink_blockers: >-
+          {{ oracle_catsbp_softlink_stat.results | default([])
+             | selectattr('stat.exists', 'defined')
+             | selectattr('stat.exists')
+             | selectattr('stat.isdir', 'defined')
+             | selectattr('stat.isdir')
+             | selectattr('stat.islnk', 'defined')
+             | rejectattr('stat.islnk')
+             | map(attribute='item') | list }}
+      when:
+        - oracle_catsbp_manage_softlink | bool
+        - oracle_catsbp_softlink_replace_dir | bool
+        - oracle_catsbp_softlink_blockers | length > 0
+
+    - name: "CATSBP | Fail when the softlink destination is a real directory"
+      ansible.builtin.fail:
+        msg: >-
+          {{ oracle_catsbp_softlink_dest }} is a real directory (not a symlink)
+          on: {{ oracle_catsbp_softlink_blockers | join(', ') }}.
+          Replacing it with a link would discard that directory - most likely it
+          is the current ORACLE_HOME and the fallback for a rollback. Move it
+          aside by hand, re-run with -e oracle_catsbp_softlink_replace_dir=true
+          to have this role rename it to
+          {{ oracle_catsbp_softlink_dest }}_pre_<timestamp>, or set
+          oracle_catsbp_manage_softlink=false to skip step 1 entirely.
+      vars:
+        oracle_catsbp_softlink_blockers: >-
+          {{ oracle_catsbp_softlink_stat.results | default([])
+             | selectattr('stat.exists', 'defined')
+             | selectattr('stat.exists')
+             | selectattr('stat.isdir', 'defined')
+             | selectattr('stat.isdir')
+             | selectattr('stat.islnk', 'defined')
+             | rejectattr('stat.islnk')
+             | map(attribute='item') | list }}
+      when:
+        - oracle_catsbp_manage_softlink | bool
+        - not (oracle_catsbp_softlink_replace_dir | bool)
+        - oracle_catsbp_softlink_blockers | length > 0
+
+    - name: "CATSBP | Create the ORACLE_HOME softlink on the dr hosts first"
+      ansible.builtin.file:
+        src: "{{ oracle_catsbp_home }}"
+        dest: "{{ oracle_catsbp_softlink_dest }}"
+        state: link
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_osgroup_oinstall | default('oinstall') }}"
+        force: true
+      delegate_to: "{{ item }}"
+      loop: "{{ ansible_play_hosts_all }}"
+      loop_control:
+        label: "{{ item }} (dr)"
+      when:
+        - oracle_catsbp_manage_softlink | bool
+        - (hostvars[item].database_role
+           | default(hostvars[item].sap_db_role)
+           | default('primary') | lower) in ['standby', 'dr']
+
+    - name: "CATSBP | Create the ORACLE_HOME softlink on the primary hosts"
+      ansible.builtin.file:
+        src: "{{ oracle_catsbp_home }}"
+        dest: "{{ oracle_catsbp_softlink_dest }}"
+        state: link
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_osgroup_oinstall | default('oinstall') }}"
+        force: true
+      delegate_to: "{{ item }}"
+      loop: "{{ ansible_play_hosts_all }}"
+      loop_control:
+        label: "{{ item }} (primary)"
+      when:
+        - oracle_catsbp_manage_softlink | bool
+        - (hostvars[item].database_role
+           | default(hostvars[item].sap_db_role)
+           | default('primary') | lower) not in ['standby', 'dr']
+
+    # -------------------------------------------------------------------------
+    # 2. Shutdown - listener first, then the instance, from the CURRENT home
+    # -------------------------------------------------------------------------
+    # Shared with step 12 (shutdown_db.yml): both include the same file, and it
+    # skips whichever of the two is already stopped.
+    - name: "CATSBP | Stop the listener and instance from the current home"
+      ansible.builtin.include_tasks: shutdown_db.yml
+      vars:
+        shutdown_sid: "{{ oracle_catsbp_sid }}"
+        shutdown_home: "{{ oracle_catsbp_current_home }}"
+        shutdown_label: "pre-patch"
+
+    # # -------------------------------------------------------------------------
+    # # 3. Repoint /etc/oratab at the new ORACLE_HOME (needs root)
+    # # -------------------------------------------------------------------------
+    # - name: "CATSBP | Repoint /etc/oratab {{ oracle_catsbp_sid }} to the new home"
+    #   ansible.builtin.lineinfile:
+    #     path: /etc/oratab
+    #     regexp: '^(.*\n)'
+    #     regexp: "^{{ oracle_catsbp_sid }}:"
+    #     line: "#{{ oracle_catsbp_sid }}:{{ oracle_catsbp_home }}:N"
+    #     state: present
+    #     create: false
+    #     backup: true
+    #     owner: "{{ oracle_user | default('oracle') }}"
+    #     group: "{{ oracle_dba_group | default('dba') }}"
+    #     mode: "0664"
+    #   become: true
+    #   become_user: root
+    #   when: oracle_catsbp_update_oratab | bool
+
+    # -------------------------------------------------------------------------
+    # 3b. OUT-OF-PLACE: carry the instance configuration into the new home
+    # -------------------------------------------------------------------------
+    # /oracle/<SID>/<oracle_patch_version> is a brand new directory tree - it
+    # contains binaries only. Without these files the first STARTUP from the
+    # new home fails (ORA-01078 "failure in processing system parameters" /
+    # missing password file) and lsnrctl has no listener.ora to read.
+    # copy + remote_src + force:false is idempotent: an existing file in the
+    # new home is never overwritten, so a re-run is a no-op.
+    # Runs on BOTH primary and dr.
+    - name: "CATSBP OOP | Find instance config files in the old $ORACLE_HOME/dbs"
+      ansible.builtin.find:
+        paths: "{{ oracle_catsbp_current_home }}/dbs"
+        patterns: "{{ oracle_catsbp_oop_dbs_patterns }}"
+        file_type: any
+      register: oracle_catsbp_oop_dbs
+      changed_when: false
+      when:
+        - oracle_catsbp_oop_copy_config | bool
+        - oracle_catsbp_current_home != oracle_catsbp_home
+
+    - name: "CATSBP OOP | Copy dbs/ config (spfile, init, password file) to the new home"
+      ansible.builtin.copy:
+        src: "{{ item.path }}"
+        dest: "{{ oracle_catsbp_home }}/dbs/{{ item.path | basename }}"
+        remote_src: true
+        force: false
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: preserve
+      loop: "{{ oracle_catsbp_oop_dbs.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when:
+        - oracle_catsbp_oop_copy_config | bool
+        - oracle_catsbp_current_home != oracle_catsbp_home
+
+    - name: "CATSBP OOP | Find network/admin config in the old $ORACLE_HOME"
+      ansible.builtin.find:
+        paths: "{{ oracle_catsbp_current_home }}/network/admin"
+        patterns: "{{ oracle_catsbp_oop_net_patterns }}"
+      register: oracle_catsbp_oop_net
+      changed_when: false
+      failed_when: false
+      when:
+        - oracle_catsbp_oop_copy_config | bool
+        - oracle_catsbp_current_home != oracle_catsbp_home
+
+    - name: "CATSBP OOP | Copy network/admin config to the new home"
+      ansible.builtin.copy:
+        src: "{{ item.path }}"
+        dest: "{{ oracle_catsbp_home }}/network/admin/{{ item.path | basename }}"
+        remote_src: true
+        force: false
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: preserve
+      loop: "{{ oracle_catsbp_oop_net.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when:
+        - oracle_catsbp_oop_copy_config | bool
+        - oracle_catsbp_current_home != oracle_catsbp_home
+
+    # -- Encryption wallet (both primary and dr) ------------------------------
+    # Confirmed decision: a FULL recursive copy of wallet_directory_path from
+    # the old home into the corresponding path under the new home. The wallet
+    # is read before the instance is started from the new home, so it has to
+    # be in place now; the DB is down at this point, which is why the wallet
+    # state is taken from the precheck facts when they are available and
+    # re-queried only if they are not.
+    - name: "CATSBP OOP | Show the wallet state captured before the shutdown"
+      ansible.builtin.debug:
+        msg: >-
+          Wallet on {{ inventory_hostname }}:
+          {{ oracle_wallet_summary | default('not captured') | trim }}
+
+    # v$encryption_wallet.WRL_PARAMETER frequently comes back with a trailing
+    # slash, or through a symlinked home, so a raw string prefix test against
+    # the old ORACLE_HOME misses. Resolve both sides first.
+    - name: "CATSBP OOP | Resolve the real paths of the wallet and the two homes"
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "WALLET_REAL=$(readlink -f {{ wallet_directory_path | quote }} 2>/dev/null)"
+        echo "OLDHOME_REAL=$(readlink -f {{ oracle_catsbp_current_home | quote }} 2>/dev/null)"
+        echo "NEWHOME_REAL=$(readlink -f {{ oracle_catsbp_home | quote }} 2>/dev/null)"
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_wallet_paths
+      changed_when: false
+      when:
+        - oracle_catsbp_oop_copy_wallet | bool
+        - wallet_directory_path | default('') | trim | length > 0
+
+    - name: "CATSBP OOP | Record the resolved wallet paths"
+      ansible.builtin.set_fact:
+        oracle_catsbp_wallet_real: "{{ (oracle_catsbp_wallet_paths.stdout | regex_search('WALLET_REAL=(.*)', '\\1') | default([''], true) | first) | trim }}"
+        oracle_catsbp_oldhome_real: "{{ (oracle_catsbp_wallet_paths.stdout | regex_search('OLDHOME_REAL=(.*)', '\\1') | default([''], true) | first) | trim }}"
+        oracle_catsbp_newhome_real: "{{ (oracle_catsbp_wallet_paths.stdout | regex_search('NEWHOME_REAL=(.*)', '\\1') | default([''], true) | first) | trim }}"
+      when:
+        - oracle_catsbp_oop_copy_wallet | bool
+        - wallet_directory_path | default('') | trim | length > 0
+
+    - name: "CATSBP OOP | Stat the wallet directory reported by the database"
+      ansible.builtin.stat:
+        path: "{{ oracle_catsbp_wallet_real }}"
+      register: oracle_catsbp_wallet_src
+      changed_when: false
+      when:
+        - oracle_catsbp_oop_copy_wallet | bool
+        - oracle_catsbp_wallet_real | default('') | trim | length > 0
+
+    # Only a wallet that physically lives inside the OLD ORACLE_HOME has to be
+    # carried across - one on shared/independent storage is already reachable
+    # from the new home and must not be duplicated.
+    - name: "CATSBP OOP | Resolve the wallet destination in the new home"
+      ansible.builtin.set_fact:
+        oracle_catsbp_wallet_inside_old: >-
+          {{ oracle_catsbp_wallet_real is search('^' ~ (oracle_catsbp_oldhome_real | regex_escape) ~ '(/|$)') }}
+        oracle_catsbp_wallet_dest: >-
+          {{ oracle_catsbp_wallet_real
+             | regex_replace('^' ~ (oracle_catsbp_oldhome_real | regex_escape),
+                             oracle_catsbp_newhome_real) }}
+      when:
+        - oracle_catsbp_oop_copy_wallet | bool
+        - oracle_catsbp_wallet_real | default('') | trim | length > 0
+
+    - name: "CATSBP OOP | Copy the wallet directory into the new ORACLE_HOME"
+      ansible.builtin.copy:
+        src: "{{ oracle_catsbp_wallet_real }}/"
+        dest: "{{ oracle_catsbp_wallet_dest }}/"
+        remote_src: true
+        force: false
+        directory_mode: "0700"
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: preserve
+      when:
+        - oracle_catsbp_oop_copy_wallet | bool
+        - oracle_catsbp_wallet_src.stat.exists | default(false)
+        - oracle_catsbp_wallet_src.stat.isdir | default(false)
+        - oracle_catsbp_wallet_inside_old | default(false) | bool
+        - oracle_catsbp_oldhome_real != oracle_catsbp_newhome_real
+
+    - name: "CATSBP OOP | Report a wallet that needs no copy"
+      ansible.builtin.debug:
+        msg: >-
+          Wallet directory '{{ oracle_catsbp_wallet_real | default('none', true) }}'
+          on {{ inventory_hostname }} is outside the old ORACLE_HOME
+          ({{ oracle_catsbp_oldhome_real | default('unknown', true) }}) - it stays
+          where it is and the new home reads it from the same path. No copy
+          performed.
+      when:
+        - oracle_catsbp_oop_copy_wallet | bool
+        - oracle_catsbp_wallet_real | default('') | trim | length > 0
+        - not (oracle_catsbp_wallet_inside_old | default(false) | bool)
+
+    # A wallet that the database reported as present must be readable from the
+    # new home before the instance is started from it, otherwise the first
+    # STARTUP fails to open TDE tablespaces. Prove it rather than assume it.
+    - name: "CATSBP OOP | Stat the wallet in its post-switch location"
+      ansible.builtin.stat:
+        path: "{{ oracle_catsbp_wallet_dest if (oracle_catsbp_wallet_inside_old | default(false) | bool) else oracle_catsbp_wallet_real }}"
+      register: oracle_catsbp_wallet_final
+      changed_when: false
+      when:
+        - oracle_catsbp_oop_copy_wallet | bool
+        - oracle_wallet_present | default(false) | bool
+        - oracle_catsbp_wallet_real | default('') | trim | length > 0
+
+    - name: "CATSBP OOP | Assert the wallet is in place for the new ORACLE_HOME"
+      ansible.builtin.assert:
+        that:
+          - oracle_catsbp_wallet_final.stat.exists | default(false)
+        fail_msg: >-
+          The database reported an encryption wallet
+          ({{ oracle_wallet_summary | default('present') | trim }}) but
+          {{ oracle_catsbp_wallet_dest if (oracle_catsbp_wallet_inside_old | default(false) | bool) else oracle_catsbp_wallet_real }}
+          does not exist on {{ inventory_hostname }}. Starting the instance from
+          {{ oracle_catsbp_home }} would fail to open the wallet and TDE
+          tablespaces would be unreadable. Put the wallet in place and re-run.
+        success_msg: "Wallet is readable for the new home."
+        quiet: true
+      when:
+        - oracle_catsbp_oop_copy_wallet | bool
+        - oracle_wallet_present | default(false) | bool
+        - oracle_catsbp_wallet_real | default('') | trim | length > 0
+
+    # M4: was `ls -1 ... | wc -l` parsed as a string. stat is the module that
+    # exists for this, needs no shell, and reports per-file results.
+    - name: "CATSBP OOP | Stat the parameter file in the new home"
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ oracle_catsbp_home }}/dbs/spfile{{ oracle_catsbp_sid }}.ora"
+        - "{{ oracle_catsbp_home }}/dbs/init{{ oracle_catsbp_sid }}.ora"
+      loop_control:
+        label: "{{ item | basename }}"
+      register: oracle_catsbp_pfile
+      changed_when: false
+
+    - name: "CATSBP OOP | Fail when no spfile/pfile made it into the new home"
+      ansible.builtin.fail:
+        msg: >-
+          Neither spfile{{ oracle_catsbp_sid }}.ora nor init{{ oracle_catsbp_sid }}.ora
+          exists in {{ oracle_catsbp_home }}/dbs on {{ inventory_hostname }}.
+          STARTUP from the new out-of-place home would fail with ORA-01078.
+          Old home checked: {{ oracle_catsbp_current_home }}.
+      when: oracle_catsbp_pfile.results | selectattr('stat.exists') | list | length == 0
+
+
+    # -------------------------------------------------------------------------
+    # 5. Start the instance from the NEW home - PRIMARY ONLY
+    # -------------------------------------------------------------------------
+    # oracle_catsbp_startup_mode is 'normal' for this landscape: the catsbp
+    # driver and datapatch both run against an OPEN database. Note that
+    # "STARTUP NORMAL" is NOT valid SQL*Plus syntax - normal/open must be
+    # emitted as a bare STARTUP, which is what the Jinja below does.
+    # dr stays down until step 7, where it comes up MOUNT.
+    - name: "CATSBP | Startup the instance from the new ORACLE_HOME ({{ oracle_catsbp_startup_mode }})"
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        sqlplus -s /nolog <<'EOSQL' 2>&1
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        CONNECT / AS SYSDBA
+        STARTUP{{ '' if (oracle_catsbp_startup_mode | lower) in ['normal', 'open'] else ' ' ~ (oracle_catsbp_startup_mode | upper) }};
+        !sleep 10
+        SELECT instance_name, status, version FROM v$instance;
+        EXIT 0
+        EOSQL
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_startup_upgrade
+      changed_when: true
+      # The completion marker is written last, so ANY failure after this point
+      # leaves the instance OPEN with no marker. A corrected re-run must not
+      # die here on ORA-01081 "cannot start already-running ORACLE".
+      failed_when:
+        - oracle_catsbp_startup_upgrade.rc != 0
+        - "'ORA-01081' not in oracle_catsbp_startup_upgrade.stdout"
+      async: "{{ oracle_catsbp_startup_timeout | int }}"
+      poll: 15
+      when: database_role == 'primary'
+
+    # -------------------------------------------------------------------------
+    # 6. SAP Bundle Patch - oradism, Oracle-Home processes, catsbp driver
+    # -------------------------------------------------------------------------
+    # Whole block is PRIMARY ONLY.
+    #
+    # oradism was moved aside by install_gold_image.yml before MOPatch ran.
+    # It is a root-owned setuid binary, so ownership and mode are restored
+    # here exactly as SAP documents them (chown root + chmod 4750). Escalation
+    # style matches the rest of the role: become_user root rather than a
+    # literal `su root -c`.
+    # install_gold_image.yml renamed oradism to oradism_bkp<timestamp> before
+    # MOPatch ran. MOPatch normally delivers a fresh binary; when it does not,
+    # the newest backup is put back so the chown/chmod below has something to
+    # act on. Without this the phase died here with the primary already OPEN.
+    - name: "CATSBP | Stat oradism in the new ORACLE_HOME"
+      ansible.builtin.stat:
+        path: "{{ oracle_catsbp_home }}/bin/oradism"
+      become: true
+      become_user: root
+      register: oracle_catsbp_oradism_stat
+      changed_when: false
+      when: database_role == 'primary'
+
+    - name: "CATSBP | Restore the most recent oradism backup when MOPatch did not deliver one"
+      ansible.builtin.shell: |
+        set -o pipefail
+        bkp=$(ls -1t {{ oracle_catsbp_home }}/bin/oradism_bkp* 2>/dev/null | head -1)
+        if [ -z "$bkp" ]; then
+          echo "NO_ORADISM_BACKUP_FOUND"
+          exit 1
+        fi
+        mv "$bkp" {{ oracle_catsbp_home }}/bin/oradism
+        echo "RESTORED_FROM=$bkp"
+      args:
+        executable: /bin/bash
+      become: true
+      become_user: root
+      register: oracle_catsbp_oradism_restore
+      changed_when: "'RESTORED_FROM=' in oracle_catsbp_oradism_restore.stdout"
+      failed_when: oracle_catsbp_oradism_restore.rc != 0
+      when:
+        - database_role == 'primary'
+        - not (oracle_catsbp_oradism_stat.stat.exists | default(false))
+
+    - name: "CATSBP | Restore oradism ownership and permissions as root"
+      ansible.builtin.shell: |
+        set -o pipefail
+        chown root {{ oracle_catsbp_home }}/bin/oradism
+        chmod 4750 {{ oracle_catsbp_home }}/bin/oradism
+        ls -al {{ oracle_catsbp_home }}/bin/oradism
+      args:
+        executable: /bin/bash
+      become: true
+      become_user: root
+      register: oracle_catsbp_oradism
+      changed_when: oracle_catsbp_oradism.rc == 0
+      failed_when: oracle_catsbp_oradism.rc != 0
+      when: database_role == 'primary'
+
+    - name: "CATSBP | Show the restored oradism permissions"
+      ansible.builtin.debug:
+        var: oracle_catsbp_oradism.stdout_lines
+      when:
+        - database_role == 'primary'
+        - oracle_catsbp_oradism is not skipped
+
+    - name: "CATSBP | Start the listener from the new ORACLE_HOME"
+      ansible.builtin.shell: |
+        set -o pipefail
+        lsnrctl start {{ oracle_listener_name | default('LISTENER') }} 2>&1
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_lsnr_start
+      failed_when:
+        - oracle_catsbp_lsnr_start.rc != 0
+        - "'TNS-01106' not in oracle_catsbp_lsnr_start.stdout"
+      changed_when: "'TNS-01106' not in oracle_catsbp_lsnr_start.stdout"
+      when:
+        - oracle_catsbp_manage_listener | bool
+        - database_role == 'primary'
+
+    - name: "CATSBP | Register the database with the listener"
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        sqlplus -s / as sysdba <<'EOSQL' 2>&1
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        ALTER SYSTEM REGISTER;
+        EXIT 0
+        EOSQL
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_register
+      changed_when: false
+      when:
+        - oracle_catsbp_manage_listener | bool
+        - database_role == 'primary'
+
+    # Single instance per host (confirmed): the SID this run targets.
+    - name: "CATSBP | Run the SAP Bundle Patch driver for {{ oracle_catsbp_sid }}"
+      ansible.builtin.shell: |
+        set -o pipefail
+         . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        env ORACLE_HOME="$ORACLE_HOME" ORACLE_SID={{ oracle_catsbp_sid }} \
+          {{ oracle_catsbp_driver }} 2>&1 | tee {{ catsbp_log | quote }}
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_run
+      changed_when: oracle_catsbp_run.rc == 0
+      # Captured, then judged by the explicit check below, so an INCOMPLETE
+      # run produces the log-pointing message instead of a bare rc failure.
+      failed_when: false
+      async: "{{ oracle_catsbp_driver_timeout | int }}"
+      poll: 30
+      when:
+        - oracle_catsbp_run_driver | bool
+        - database_role == 'primary'
+
+    - name: "CATSBP | Show the catsbp driver output"
+      ansible.builtin.debug:
+        var: oracle_catsbp_run.stdout_lines
+      when:
+        - oracle_catsbp_run_driver | bool
+        - database_role == 'primary'
+        - oracle_catsbp_run is not skipped
+
+    # Confirmed decision: on INCOMPLETE (or a non-zero rc) the play FAILS with
+    # a message pointing at the log. The DBA resolves it manually and re-runs;
+    # no automatic retry is built here.
+    - name: "CATSBP | Fail when the catsbp driver did not complete"
+      ansible.builtin.fail:
+        msg: >-
+          The SAP Bundle Patch driver {{ oracle_catsbp_driver }} did not
+          complete on {{ inventory_hostname }} [{{ oracle_catsbp_sid }}]:
+          rc={{ oracle_catsbp_run.rc | default('unknown') }},
+          overall status
+          {{ 'INCOMPLETE' if (oracle_catsbp_run.stdout | default('') is search(oracle_catsbp_incomplete_pattern)) else 'FAILED' }}.
+          Resolve it manually and re-run this phase - nothing is retried
+          automatically and no completion marker has been written.
+          Log: {{ catsbp_log }} (also fetched to
+          {{ oracle_patch_fetch_dest }}/{{ inventory_hostname }}/).
+      when:
+        - oracle_catsbp_run_driver | bool
+        - database_role == 'primary'
+        - oracle_catsbp_run is not skipped
+        - (oracle_catsbp_run.rc | default(1)) != 0 or
+          (oracle_catsbp_run.stdout | default('') is search(oracle_catsbp_incomplete_pattern))
+
+    # -------------------------------------------------------------------------
+    # 6b. datapatch - Oracle RU SQL rollout (PRIMARY ONLY)
+    # -------------------------------------------------------------------------
+    - name: "CATSBP | Run datapatch -verbose"
+      ansible.builtin.shell: |
+        set -o pipefail
+         . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+         "$ORACLE_HOME"/OPatch/datapatch -verbose 2>&1 | tee {{ datapatch_log | quote }}
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_datapatch
+      changed_when: >-
+        ('Installing patches' in oracle_catsbp_datapatch.stdout) or
+        ('Patch installation complete' in oracle_catsbp_datapatch.stdout)
+      failed_when: >-
+        oracle_catsbp_datapatch.rc != 0 or
+        ('Error' in oracle_catsbp_datapatch.stdout and 'with errors' in oracle_catsbp_datapatch.stdout)
+      async: "{{ oracle_catsbp_datapatch_timeout | int }}"
+      poll: 30
+      when:
+        - oracle_catsbp_run_datapatch | bool
+        - database_role == 'primary'
+
+    # # -------------------------------------------------------------------------
+    # # 7. Restart from the new home - primary to NORMAL/OPEN, dr to MOUNT
+    # # -------------------------------------------------------------------------
+    # # Confirmed decision: this bounce ALWAYS runs. It is the point at which the
+    # # database is proven to come up cleanly from the new home with the patched
+    # # dictionary in place, and it is what puts the standby into MOUNT.
+    # - name: "CATSBP | Restart the primary in NORMAL (OPEN) mode from the new home"
+    #   ansible.builtin.shell: |
+    #     set -o pipefail
+    #     . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+    #     sqlplus -s /nolog <<'EOSQL' 2>&1
+    #     WHENEVER SQLERROR EXIT SQL.SQLCODE
+    #     CONNECT / AS SYSDBA
+    #     SHUTDOWN IMMEDIATE;
+    #     STARTUP;
+    #     SELECT instance_name, status, version FROM v$instance;
+    #     EXIT 0
+    #     EOSQL
+    #   args:
+    #     executable: /bin/bash
+    #   register: oracle_catsbp_restart
+    #   changed_when: true
+    #   async: "{{ oracle_catsbp_startup_timeout | int }}"
+    #   poll: 15
+    #   when: database_role == 'primary'
+
+    # # RULE: the shutdown and the MOUNT must be SEPARATE tasks. The standby is
+    # # still down from step 2, so SHUTDOWN IMMEDIATE always emits ORA-01034 -
+    # # and a combined task whose failed_when tolerates ORA-01034 can therefore
+    # # never fail, which would report a standby that never mounted as success.
+    # - name: "CATSBP | Shut the standby down before remounting from the new home"
+    #   ansible.builtin.shell: |
+    #     set -o pipefail
+    #     . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+    #     sqlplus -s /nolog <<'EOSQL' 2>&1
+    #     CONNECT / AS SYSDBA
+    #     SHUTDOWN IMMEDIATE;
+    #     EXIT
+    #     EOSQL
+    #   args:
+    #     executable: /bin/bash
+    #   register: oracle_catsbp_standby_shutdown
+    #   # ORA-01034 (not available) / ORA-01507 (not mounted) are expected here:
+    #   # the standby was left down by step 2.
+    #   failed_when:
+    #     - oracle_catsbp_standby_shutdown.rc != 0
+    #     - "'ORA-01034' not in oracle_catsbp_standby_shutdown.stdout"
+    #     - "'ORA-01507' not in oracle_catsbp_standby_shutdown.stdout"
+    #   changed_when: "'ORA-01034' not in oracle_catsbp_standby_shutdown.stdout"
+    #   async: "{{ oracle_catsbp_shutdown_timeout | int }}"
+    #   poll: 15
+    #   when: database_role == 'standby'
+
+    # - name: "CATSBP | Restart the standby in MOUNT mode from the new home"
+    #   ansible.builtin.shell: |
+    #     set -o pipefail
+    #     . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+    #     sqlplus -s /nolog <<'EOSQL' 2>&1
+    #     WHENEVER SQLERROR EXIT SQL.SQLCODE
+    #     CONNECT / AS SYSDBA
+    #     STARTUP MOUNT;
+    #     SELECT instance_name, status, version FROM v$instance;
+    #     EXIT
+    #     EOSQL
+    #   args:
+    #     executable: /bin/bash
+    #   register: oracle_catsbp_restart_standby
+    #   changed_when: true
+    #   # ORA-01081 = already mounted, which is an acceptable end state. Anything
+    #   # else must fail: reaching MOUNT is the whole point of this step.
+    #   failed_when: >-
+    #     (oracle_catsbp_restart_standby.rc != 0 and
+    #      'ORA-01081' not in oracle_catsbp_restart_standby.stdout)
+    #     or not (oracle_catsbp_restart_standby.stdout is search('MOUNTED|ORA-01081'))
+    #   async: "{{ oracle_catsbp_startup_timeout | int }}"
+    #   poll: 15
+    #   when: database_role == 'standby'
+
+    # - name: "CATSBP | Start the listener on the standby from the new ORACLE_HOME"
+    #   ansible.builtin.shell: |
+    #     set -o pipefail
+    #     lsnrctl start {{ oracle_listener_name | default('LISTENER') }} 2>&1
+    #   args:
+    #     executable: /bin/bash
+    #   register: oracle_catsbp_lsnr_start_standby
+    #   failed_when:
+    #     - oracle_catsbp_lsnr_start_standby.rc != 0
+    #     - "'TNS-01106' not in oracle_catsbp_lsnr_start_standby.stdout"
+    #   changed_when: "'TNS-01106' not in oracle_catsbp_lsnr_start_standby.stdout"
+    #   when:
+    #     - oracle_catsbp_manage_listener | bool
+    #     - database_role == 'standby'
+
+    # -------------------------------------------------------------------------
+    # 7. Restart from the new home - primary to NORMAL/OPEN, dr to MOUNT
+    # -------------------------------------------------------------------------
+    # Confirmed decision: this bounce ALWAYS runs. It is the point at which the
+    # database is proven to come up cleanly from the new home with the patched
+    # dictionary in place, and it is what puts the standby into MOUNT.
+    - name: "CATSBP | Restart the primary in NORMAL (OPEN) mode from the new home"
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        sqlplus -s /nolog <<'EOSQL' 2>&1
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        CONNECT / AS SYSDBA
+        SHUTDOWN IMMEDIATE;
+        STARTUP;
+        @{{ patching_stage_dir }}/{{ oracle_patch_version }}_FIX_CONTROL/{{ oracle_patch_version }}_FIX_CONTROL.sql
+        SELECT instance_name, status, version FROM v$instance;
+        EXIT 0
+        EOSQL
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_restart
+      changed_when: true
+      async: "{{ oracle_catsbp_startup_timeout | int }}"
+      poll: 15
+      when: database_role == 'primary'
+
+    # RULE: the shutdown and the MOUNT must be SEPARATE tasks. The standby is
+    # still down from step 2, so SHUTDOWN IMMEDIATE always emits ORA-01034 -
+    # and a combined task whose failed_when tolerates ORA-01034 can therefore
+    # never fail, which would report a standby that never mounted as success.
+    - name: "CATSBP | Shut the standby down before remounting from the new home"
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        sqlplus -s /nolog <<'EOSQL' 2>&1
+        CONNECT / AS SYSDBA
+        SHUTDOWN IMMEDIATE;
+        EXIT
+        EOSQL
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_standby_shutdown
+      # ORA-01034 (not available) / ORA-01507 (not mounted) are expected here:
+      # the standby was left down by step 2.
+      failed_when:
+        - oracle_catsbp_standby_shutdown.rc != 0
+        - "'ORA-01034' not in oracle_catsbp_standby_shutdown.stdout"
+        - "'ORA-01507' not in oracle_catsbp_standby_shutdown.stdout"
+      changed_when: "'ORA-01034' not in oracle_catsbp_standby_shutdown.stdout"
+      async: "{{ oracle_catsbp_shutdown_timeout | int }}"
+      poll: 15
+      when: database_role == 'standby'
+
+    - name: "CATSBP | Restart the standby in MOUNT mode from the new home"
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        sqlplus -s /nolog <<'EOSQL' 2>&1
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        CONNECT / AS SYSDBA
+        STARTUP MOUNT;
+        @{{ patching_stage_dir }}/{{ oracle_patch_version }}_FIX_CONTROL/{{ oracle_patch_version }}_FIX_CONTROL.sql
+        SELECT instance_name, status, version FROM v$instance;
+        EXIT
+        EOSQL
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_restart_standby
+      changed_when: true
+      # ORA-01081 = already mounted, which is an acceptable end state. Anything
+      # else must fail: reaching MOUNT is the whole point of this step.
+      failed_when: >-
+        (oracle_catsbp_restart_standby.rc != 0 and
+         'ORA-01081' not in oracle_catsbp_restart_standby.stdout)
+        or not (oracle_catsbp_restart_standby.stdout is search('MOUNTED|ORA-01081'))
+      async: "{{ oracle_catsbp_startup_timeout | int }}"
+      poll: 15
+      when: database_role == 'standby'
+
+    - name: "CATSBP | Start the listener on the standby from the new ORACLE_HOME"
+      ansible.builtin.shell: |
+        set -o pipefail
+        lsnrctl start {{ oracle_listener_name | default('LISTENER') }} 2>&1
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_lsnr_start_standby
+      failed_when:
+        - oracle_catsbp_lsnr_start_standby.rc != 0
+        - "'TNS-01106' not in oracle_catsbp_lsnr_start_standby.stdout"
+      changed_when: "'TNS-01106' not in oracle_catsbp_lsnr_start_standby.stdout"
+      when:
+        - oracle_catsbp_manage_listener | bool
+        - database_role == 'standby'
+    # -------------------------------------------------------------------------
+    # 8. utlrp - recompile invalid objects (PRIMARY ONLY)
+    # -------------------------------------------------------------------------
+    - name: "CATSBP | Recompile invalid objects (utlrp.sql)"
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        sqlplus -s /nolog <<'EOSQL' 2>&1 | tee {{ utlrp_log | quote }}
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        CONNECT / AS SYSDBA
+        SET ECHO ON
+        @?/rdbms/admin/utlrp.sql
+        EXIT 0
+        EOSQL
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_utlrp
+      changed_when: oracle_catsbp_utlrp.rc == 0
+      async: "{{ oracle_catsbp_utlrp_timeout | int }}"
+      poll: 30
+      when:
+        - oracle_catsbp_run_utlrp | bool
+        - database_role == 'primary'
+
+    # -------------------------------------------------------------------------
+    # 9. Verification - BOTH roles
+    # -------------------------------------------------------------------------
+    # dr runs and displays instance / database / Data Guard sync only. The
+    # dba_registry, dba_registry_sqlpatch and invalid-objects-by-owner-type
+    # sections are not rendered into its SQL at all.
+    #
+    # OOP-specific: prove the instance is running the NEW binaries. A missed
+    # oratab/dotenv update silently restarts the DB from the old home and the
+    # patch appears "applied" while production still runs unpatched code.
+    - name: "CATSBP OOP | Resolve the ORACLE_HOME of the running pmon process"
+      ansible.builtin.shell: |
+        set -o pipefail
+        pid=$(pgrep -f "[o]ra_pmon_{{ oracle_catsbp_sid }}" | head -1)
+        if [ -n "$pid" ]; then
+          readlink -f /proc/$pid/exe | sed 's:/bin/oracle$::'
+        fi
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_running_home
+      changed_when: false
+      when: oracle_catsbp_verify_running_home | bool
+
+    - name: "CATSBP OOP | Assert the instance is running from the new ORACLE_HOME"
+      ansible.builtin.assert:
+        that:
+          - (oracle_catsbp_running_home.stdout | trim) == oracle_catsbp_home
+        fail_msg: >-
+          {{ oracle_catsbp_sid }} on {{ inventory_hostname }} is running from
+          '{{ oracle_catsbp_running_home.stdout | trim }}' but the out-of-place
+          target home is '{{ oracle_catsbp_home }}'. The instance was started
+          from the wrong home - check /etc/oratab and ~{{ oracle_user | default('oracle') }}/.dbenv*.
+        success_msg: "Instance is running from the new out-of-place home {{ oracle_catsbp_home }}."
+        quiet: true
+      when:
+        - oracle_catsbp_verify_running_home | bool
+        - oracle_catsbp_running_home.stdout | default('') | trim | length > 0
+
+    # H7: resolve the tolerance from the precheck baseline (primary only - the
+    # baseline is only ever recorded on primary).
+    - name: "CATSBP | Resolve the invalid-object tolerance"
+      ansible.builtin.include_tasks: read_invalid_baseline.yml
+      when: database_role == 'primary'
+
+    - name: "CATSBP | Render the post-catsbp verification SQL"
+      ansible.builtin.template:
+        src: catsbp_verify.sql.j2
+        dest: "{{ verify_sql }}"
+        mode: "0640"
+      vars:
+        verify_spool_file: "{{ verify_log }}"
+        catsbp_verify_primary: "{{ database_role == 'primary' }}"
+        counters_include_dictionary: "{{ database_role == 'primary' }}"
+
+    - name: "CATSBP | Verify the database after the home switch"
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        sqlplus -s /nolog @{{ verify_sql }} 2>&1
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_verify
+      changed_when: false
+
+    - name: "CATSBP | Parse the common verification counters"
+      ansible.builtin.set_fact:
+        oracle_catsbp_db_status: >-
+          {{ (oracle_catsbp_verify.stdout | regex_search('DB_STATUS=(\S+)', '\1')
+              | default([], true) | first) | default('UNKNOWN', true) }}
+        oracle_catsbp_db_version: >-
+          {{ (oracle_catsbp_verify.stdout | regex_search('DB_VERSION=(\S+)', '\1')
+              | default([], true) | first) | default('UNKNOWN', true) }}
+        # Defaults so the summary renders identically on dr.
+        oracle_catsbp_invalid_count: "n/a"
+        oracle_catsbp_bad_components: "n/a"
+        oracle_catsbp_standby_status: "n/a (primary)"
+
+    - name: "CATSBP | Parse the data-dictionary counters (primary only)"
+      ansible.builtin.set_fact:
+        oracle_catsbp_invalid_count: >-
+          {{ (oracle_catsbp_verify.stdout | regex_search('INVALID_OBJECTS=([0-9]+)', '\1')
+              | default([], true) | first) | default(-1, true) }}
+        oracle_catsbp_bad_components: >-
+          {{ (oracle_catsbp_verify.stdout | regex_search('INVALID_COMPONENTS=([0-9]+)', '\1')
+              | default([], true) | first) | default(-1, true) }}
+      when: database_role == 'primary'
+
+    # RULE: keep each parsed field on ONE line and compose the summary string
+    # in a second set_fact. A folded (>-) scalar whose continuation lines are
+    # more indented preserves the newlines, which would put literal line breaks
+    # inside the summary value.
+    - name: "CATSBP | Parse the Data Guard sync fields (dr only)"
+      vars:
+        dg_out: "{{ oracle_catsbp_verify.stdout | default('') }}"
+      ansible.builtin.set_fact:
+        oracle_catsbp_apply_lag: "{{ (dg_out | regex_search('APPLY_LAG=([^|\\r\\n]*)', '\\1') | default(['N/A'], true) | first) | trim }}"
+        oracle_catsbp_transport_lag: "{{ (dg_out | regex_search('TRANSPORT_LAG=([^|\\r\\n]*)', '\\1') | default(['N/A'], true) | first) | trim }}"
+        oracle_catsbp_recovery_mode: "{{ (dg_out | regex_search('RECOVERY_MODE=([^|\\r\\n]*)', '\\1') | default(['N/A'], true) | first) | trim }}"
+      when: database_role == 'standby'
+
+    - name: "CATSBP | Compose the Data Guard sync status (dr only)"
+      ansible.builtin.set_fact:
+        oracle_catsbp_standby_status: >-
+          apply_lag={{ oracle_catsbp_apply_lag }},
+          transport_lag={{ oracle_catsbp_transport_lag }},
+          recovery_mode={{ oracle_catsbp_recovery_mode }}
+      when: database_role == 'standby'
+
+    - name: "CATSBP | Verification detail"
+      ansible.builtin.debug:
+        msg:
+          - "Host             : {{ inventory_hostname }}"
+          - "SID              : {{ oracle_catsbp_sid }}"
+          - "Database role    : {{ database_role }}"
+          - "Oracle version   : {{ oracle_catsbp_db_version }}"
+          - "ORACLE_HOME (new): {{ oracle_catsbp_home }}"
+          - "ORACLE_HOME (old): {{ oracle_catsbp_current_home | default('unknown') }}"
+          - "Running from     : {{ oracle_catsbp_running_home.stdout | default('n/a') | trim }}"
+          - "Startup mode     : {{ oracle_catsbp_db_status }} (target {{ oracle_catsbp_target_state }})"
+          - "DB sync status   : {{ oracle_catsbp_standby_status | trim }}"
+
+    - name: "CATSBP | Report invalid objects for manual review (primary only)"
+      ansible.builtin.debug:
+        msg: >-
+          Invalid objects on {{ inventory_hostname }} [{{ oracle_catsbp_sid }}]:
+          {{ oracle_catsbp_invalid_count }} now
+          (pre-patch baseline {{ oracle_invalid_baseline | default('unknown') }},
+          delta {{ (oracle_catsbp_invalid_count | int) - (oracle_invalid_baseline | int)
+                   if (oracle_invalid_baseline | default(-1) | int) >= 0 else 'n/a' }}).
+          NOT treated as a failure - recompile by hand and review the breakdown
+          by owner/object_type in {{ verify_log }}.
+      when: database_role == 'primary'
+
+    - name: "CATSBP | Assert the primary came back healthy"
+      ansible.builtin.assert:
+        that:
+          - oracle_catsbp_db_status in ['OPEN', 'READ WRITE']
+          - (oracle_catsbp_bad_components | int) == 0
+          # Invalid objects are report-only by default - see
+          # oracle_invalid_objects_fail. Registry components stay fatal:
+          # those are genuine patch failures.
+          - (not (oracle_invalid_objects_fail | bool)) or
+            ((oracle_catsbp_invalid_count | int) <= (oracle_invalid_effective_max | int))
+        fail_msg: >-
+          Post-catsbp verification FAILED on {{ inventory_hostname }}:
+          db_status={{ oracle_catsbp_db_status }},
+          invalid_components={{ oracle_catsbp_bad_components }},
+          invalid_objects={{ oracle_catsbp_invalid_count }}
+          (max allowed {{ oracle_invalid_effective_max | default('n/a') }},
+           pre-patch baseline {{ oracle_invalid_baseline | default('unknown') }}).
+          Full output: {{ verify_log }}
+        success_msg: >-
+          Post-catsbp verification OK - status={{ oracle_catsbp_db_status }},
+          invalid_objects={{ oracle_catsbp_invalid_count }}.
+        quiet: true
+      when: database_role == 'primary'
+
+    - name: "CATSBP | Assert the standby came back MOUNTED"
+      ansible.builtin.assert:
+        that:
+          - oracle_catsbp_db_status in oracle_postcheck_standby_ok_status
+        fail_msg: >-
+          Standby verification FAILED on {{ inventory_hostname }}:
+          db_status={{ oracle_catsbp_db_status }}
+          (expected one of {{ oracle_postcheck_standby_ok_status | join(', ') }}).
+          Data Guard: {{ oracle_catsbp_standby_status | trim }}.
+          Full output: {{ verify_log }}
+        success_msg: >-
+          Standby verification OK - status={{ oracle_catsbp_db_status }},
+          {{ oracle_catsbp_standby_status | trim }}.
+        quiet: true
+      when: database_role == 'standby'
+
+    # -------------------------------------------------------------------------
+    # 10. Dotfiles + completion marker
+    # -------------------------------------------------------------------------
+    # OOP: the dotfiles still export the OLD ORACLE_HOME. Re-render them with
+    # oracle_version_dir = oracle_patch_version so any interactive sqlplus /
+    # brtools / SAP startup script picks up the new home. force: true here is
+    # deliberate - unlike db_precheck.yml we DO want to overwrite.
+    # - name: "CATSBP OOP | Re-render oracle dotfiles against the new ORACLE_HOME"
+    #   ansible.builtin.template:
+    #     src: "{{ item.src }}"
+    #     dest: "{{ oracle_user_home | default('/home/' ~ (oracle_user | default('oracle'))) }}/{{ item.dest }}"
+    #     owner: "{{ oracle_user | default('oracle') }}"
+    #     group: "{{ oracle_dba_group | default('dba') }}"
+    #     mode: "0644"
+    #     backup: true
+    #     force: true
+    #   loop:
+    #     - { src: "dbenv.sh.j2", dest: ".dbenv.sh" }
+    #     - { src: "dbenv.csh.j2", dest: ".dbenv.csh" }
+    #     - { src: "dbenv.sh.j2", dest: ".dbenv_{{ ansible_hostname | upper }}.sh" }
+    #     - { src: "dbenv.csh.j2", dest: ".dbenv_{{ ansible_hostname | upper }}.csh" }
+    #   loop_control:
+    #     label: "{{ item.dest }}"
+    #   vars:
+    #     oracle_version_dir: "{{ oracle_patch_version }}"
+    #   when: oracle_catsbp_update_dotenv | bool
+
+    # M5: the completion marker is the LAST thing written before the phase
+    # hands off, so it only exists when every step actually succeeded.
+    - name: "CATSBP | Write the completion marker"
+      ansible.builtin.copy:
+        dest: "{{ oracle_catsbp_marker_path }}"
+        content: |
+          CATSBP / datapatch completed successfully
+          sid            : {{ oracle_catsbp_sid }}
+          database_role  : {{ database_role }}
+          version        : {{ oracle_patch_version }}
+          ru_patch_id    : {{ oracle_ru_patch_id | default('N/A') }}
+          change_number  : {{ change_number }}
+          oracle_home    : {{ oracle_catsbp_home }}
+          previous_home  : {{ oracle_catsbp_current_home | default('unknown') }}
+          completed_at   : {{ ansible_date_time.iso8601 }}
+          executed_by    : {{ lookup('env', 'USER') | default('ansible', true) }}
+          catsbp_log     : {{ catsbp_log }}
+          datapatch_log  : {{ datapatch_log }}
+          verify_log     : {{ verify_log }}
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: "0644"
+
+    - name: "CATSBP | Notify patch completion handlers"
+      ansible.builtin.debug:
+        msg: "CATSBP completed on {{ inventory_hostname }} - notifying completion handlers."
+      changed_when: true
+      notify: "oracle patch completed"
+
+    # -------------------------------------------------------------------------
+    # 11. Summary - BOTH roles (before the stop, per the change request order)
+    # -------------------------------------------------------------------------
+    - name: "CATSBP | Show the phase summary"
+      ansible.builtin.include_tasks: catsbp_summary.yml
+
+    # -------------------------------------------------------------------------
+    # 12. Stop the database and listener - BOTH roles
+    # -------------------------------------------------------------------------
+    # The playbook imports sap_start.yml straight after this play; that
+    # playbook is owned by another team and brings SAP and the database back
+    # up. It is referenced here, never edited.
+    #
+    # Confirmed decision: this reuses the SAME shutdown_db.yml that step 2
+    # uses - now against the NEW home, since that is where the instance is
+    # running from at this point.
+    - name: "CATSBP | Stop the database and listener before handing off to sap_start.yml"
+      ansible.builtin.include_tasks: shutdown_db.yml
+      vars:
+        shutdown_sid: "{{ oracle_catsbp_sid }}"
+        shutdown_home: "{{ oracle_catsbp_home }}"
+        shutdown_label: "hand-off"
+      when: oracle_catsbp_final_stop | bool
+
+    - name: "CATSBP | Confirm the hand-off to sap_start.yml"
+      ansible.builtin.debug:
+        msg: >-
+          {{ oracle_catsbp_sid }} on {{ inventory_hostname }} ({{ database_role }})
+          is patched to {{ oracle_patch_version }} and stopped. SAP start-up is
+          handed off to sap_start.yml, which the playbook imports next.
+      when: oracle_catsbp_final_stop | bool
+
+  # ===========================================================================
+  # ALWAYS - logs are collected whether we succeeded or failed
+  # ===========================================================================
+  # There is deliberately NO rescue: block (confirmed decision). A failure
+  # leaves the database exactly as it is and aborts the run; only cleanup and
+  # log collection happen below.
+  always:
+    - name: "CATSBP | Remove rendered temporary SQL wrappers"
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ verify_sql }}"
+      when: oracle_catsbp_cleanup_sql | bool
+
+    - name: "CATSBP | List generated log files"
+      ansible.builtin.find:
+        paths: "{{ oracle_patch_log_dir }}"
+        patterns: "*_{{ oracle_catsbp_ts }}.log"
+      register: oracle_catsbp_logs
+      changed_when: false
+
+    - name: "CATSBP | Fetch logs back to the controller"
+      ansible.builtin.fetch:
+        src: "{{ item.path }}"
+        dest: "{{ oracle_patch_fetch_dest }}/{{ inventory_hostname }}/"
+        flat: true
+        fail_on_missing: false
+      loop: "{{ oracle_catsbp_logs.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | basename }}"
+      when: oracle_patch_fetch_logs | bool
+
+    # 11. Summary - both roles. dr hides exactly the same registry /
+    # invalid-object detail it never collected in step 9.
+    # Step 11 normally runs inside the block, before the step 12 stop. This
+    # include is the failure path only: if the block aborted before reaching
+    # the summary, an operator still gets one.
+    - name: "CATSBP | Show the phase summary (failure path)"
+      ansible.builtin.include_tasks: catsbp_summary.yml
+      when: not (oracle_catsbp_summary_shown | default(false) | bool)

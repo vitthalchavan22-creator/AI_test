@@ -1,0 +1,19 @@
+---
+# =============================================================================
+# roles/db_healthcheck/meta/main.yml
+# =============================================================================
+# Was: dependencies: [oracle_env_facts]
+#
+# The oracle_env_facts role has been consolidated into
+# oracle_db_start_stop_task (tasks/env_facts.yml) and removed from the
+# repository. A meta dependency cannot target a single tasks file, so the
+# environment discovery is now pulled in explicitly as the first task of
+# tasks/main.yml via include_role + tasks_from.
+#
+# That is also better behaviour than the old meta dependency: include_role
+# honours the "already discovered" guard inside env_facts.yml, so running
+# db_healthcheck in the same play as oracle_db_start_stop_task no longer
+# sources the oracle profile twice.
+# =============================================================================
+
+dependencies: []

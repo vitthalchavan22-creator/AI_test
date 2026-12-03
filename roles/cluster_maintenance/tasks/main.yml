@@ -1,0 +1,68 @@
+# ==========================================================
+# Detect PCS
+# ==========================================================
+- name: Check if pcs is installed
+  command: which pcs
+  register: pcs_check
+  changed_when: false
+  failed_when: false
+
+- name: Skip if not a cluster node
+  meta: end_host
+  when: pcs_check.rc != 0
+
+
+# ==========================================================
+# Get cluster status
+# ==========================================================
+- name: Get cluster status
+  command: pcs status
+  register: pcs_status
+  changed_when: false
+
+
+# ==========================================================
+# Identify ACTIVE node
+# ==========================================================
+- name: Extract active node 
+  set_fact:
+    cluster_active_node: >-
+      {{
+        (
+          pcs_status.stdout_lines
+          | select('search', 'Started')
+          | map('regex_search', 'on\\s+(\\S+)', '\\1')
+          | select('string')
+          | list
+        )[0] | default(inventory_hostname)
+      }}
+
+- name: Skip if not active node
+  meta: end_host
+  when: inventory_hostname != cluster_active_node
+
+
+# ==========================================================
+# Enable maintenance (idempotent)
+# ==========================================================
+- name: Get current maintenance mode
+  command: pcs property show maintenance-mode
+  register: current_mode
+  changed_when: false
+  failed_when: false
+
+- name: Enable maintenance mode
+  command: pcs property set maintenance-mode=true
+  when: "'true' not in current_mode.stdout"
+
+
+# ==========================================================
+# Verify
+# ==========================================================
+- name: Verify maintenance mode
+  command: pcs property show maintenance-mode
+  register: verify_mode
+  changed_when: false
+
+- debug:
+    msg: "Maintenance mode: {{ verify_mode.stdout }}"

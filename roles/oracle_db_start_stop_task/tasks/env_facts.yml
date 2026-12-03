@@ -1,0 +1,210 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/tasks/env_facts.yml
+# =============================================================================
+# Computes ORACLE_SID / ORACLE_HOME / TNS_ADMIN and the environment dict used
+# by every sqlplus / lsnrctl task in this project.
+#
+# SID AUTHORITY: ORACLE_SID is always "{{ sap_sid | upper }}" from inventory.
+# The oracle profile is NOT trusted for the SID - a profile with an
+# interactive-shell guard exports an empty ORACLE_SID and every derived path
+# then collapses to /oracle//19, /sapmnt//profile/oracle etc.
+#
+# HOME AUTHORITY: /etc/oratab, keyed on the same SID. The profile is used only
+# for TNS_ADMIN / PATH / LD_LIBRARY_PATH, and only when its value is not
+# corrupted by an empty SID (detected as '//' in the path).
+#
+# Discovery is skipped when it already ran for this host in this play; set
+# oracle_env_facts_force=true to re-discover. ORACLE_SID is re-asserted on
+# every invocation regardless, so a cached dict can never carry a stale SID.
+#
+# SAP-on-Oracle convention: /oracle/<SID>/<version>  e.g. /oracle/PR1/19
+# =============================================================================
+
+# --- Pre-flight --------------------------------------------------------------
+# sap_sid is now the source of truth, so it is validated before anything else.
+- name: Assert required inventory variables are defined
+  ansible.builtin.assert:
+    that:
+      - sap_sid is defined
+      - sap_sid | string | trim | length > 0
+      - database_role is defined or sap_db_role is defined
+      - (database_role | default('') | lower) in ['primary', 'standby'] or
+        (sap_db_role | default('') | lower) in ['primary', 'dr']
+    fail_msg: >-
+      Host {{ inventory_hostname }} must define 'sap_sid' (e.g. SAP) and
+      either 'database_role' or 'sap_db_role' with valid values:
+      database_role: primary/standby OR sap_db_role: primary/dr.
+    quiet: true
+
+# --- ORACLE_SID: inventory only, never the profile ---------------------------
+- name: "Set ORACLE_SID from inventory ({{ sap_sid | upper }})"
+  ansible.builtin.set_fact:
+    oracle_sid: "{{ sap_sid | upper }}"
+
+# --- ORACLE_HOME: /etc/oratab, keyed on that SID -----------------------------
+- name: Read the /etc/oratab file securely
+  ansible.builtin.slurp:
+    src: /etc/oratab
+  register: oratab_raw
+  become: true
+  become_user: "{{ oracle_user }}"
+
+# regex_search with a capture group returns a LIST - '| first' is required or
+# the fact becomes "['/oracle/SID/19']" instead of the path.
+- name: Parse oratab to extract ORACLE_HOME for target SID
+  ansible.builtin.set_fact:
+    oracle_home_oratab: >-
+      {{ ((oratab_raw.content | b64decode)
+          | regex_search('^' ~ (sap_sid | upper | regex_escape) ~ ':([^:]+):',
+                         '\1', multiline=True)
+          | default([], true) | first) | default('', true) | trim }}
+
+- name: Fail explicitly if the target SID was not found in oratab
+  ansible.builtin.fail:
+    msg: >-
+      The SID '{{ sap_sid | upper }}' was not found in /etc/oratab on
+      {{ inventory_hostname }}. Add the instance to oratab, or correct sap_sid
+      in inventory.
+  when: oracle_home_oratab | length == 0
+
+- name: Skip environment discovery when it already ran for this host
+  ansible.builtin.debug:
+    msg: >-
+      Oracle environment already discovered for {{ inventory_hostname }}
+      (ORACLE_SID={{ oracle_sid }}, ORACLE_HOME={{ oracle_home | default('?') }})
+      - reusing it.
+  when:
+    - oracle_env is defined
+    - oracle_home is defined
+    - tns_admin is defined
+    - not (oracle_env_facts_force | default(false) | bool)
+
+- name: Discover the Oracle environment
+  when: >-
+    (oracle_env is not defined) or
+    (oracle_home is not defined) or
+    (tns_admin is not defined) or
+    (oracle_env_facts_force | default(false) | bool)
+  block:
+    # ORACLE_SID/ORACLE_HOME are exported BEFORE the profile is sourced, so a
+    # profile that derives TNS_ADMIN from $ORACLE_SID produces correct paths
+    # instead of /sapmnt//profile/oracle. python3 emits JSON to avoid the
+    # split('=') pitfall on values that themselves contain '='.
+    - name: Source the oracle profile and capture the Oracle environment as JSON
+      ansible.builtin.shell: |
+        set +e
+        export ORACLE_SID={{ sap_sid | upper | quote }}
+        export ORACLE_HOME={{ oracle_home_oratab | quote }}
+        . {{ oracle_profile_path }}
+        python3 -c "
+        import json, os
+        keys = ['ORACLE_SID', 'ORACLE_HOME', 'TNS_ADMIN', 'PATH', 'LD_LIBRARY_PATH']
+        data = {k: (os.environ.get(k) or '').strip() for k in keys}
+        print(json.dumps(data))
+        "
+      args:
+        executable: /bin/bash
+      register: oracle_env_raw
+      changed_when: false
+      check_mode: false
+      become: true
+      become_user: "{{ oracle_user }}"
+
+    - name: Parse captured JSON into a dict
+      ansible.builtin.set_fact:
+        oracle_profile_env: "{{ oracle_env_raw.stdout | trim | from_json }}"
+
+    # A path containing '//' means the profile expanded an empty $ORACLE_SID,
+    # so that value is discarded in favour of the oratab / derived one.
+    - name: Resolve ORACLE_HOME and TNS_ADMIN, rejecting SID-corrupted values
+      vars:
+        prof_home: "{{ oracle_profile_env['ORACLE_HOME'] | default('', true) | trim }}"
+        prof_tns: "{{ oracle_profile_env['TNS_ADMIN'] | default('', true) | trim }}"
+        home_usable: "{{ prof_home | length > 0 and '//' not in prof_home }}"
+        tns_usable: "{{ prof_tns | length > 0 and '//' not in prof_tns }}"
+      ansible.builtin.set_fact:
+        oracle_home: "{{ oracle_home_oratab if oracle_home_oratab | length > 0 else prof_home }}"
+        tns_admin: >-
+          {{ prof_tns if tns_usable
+             else ((oracle_home_oratab if oracle_home_oratab | length > 0 else prof_home)
+                   ~ '/network/admin') }}
+
+    - name: Compute Oracle environment dict for use in 'environment:' on shell tasks
+      vars:
+        prof_path: "{{ oracle_profile_env['PATH'] | default('', true) | trim }}"
+        prof_ldp: "{{ oracle_profile_env['LD_LIBRARY_PATH'] | default('', true) | trim }}"
+        path_usable: "{{ prof_path | length > 0 and '//' not in prof_path }}"
+        ldp_usable: "{{ prof_ldp | length > 0 and '//' not in prof_ldp }}"
+      ansible.builtin.set_fact:
+        oracle_env:
+          ORACLE_HOME: "{{ oracle_home }}"
+          ORACLE_SID: "{{ sap_sid | upper }}"
+          TNS_ADMIN: "{{ tns_admin }}"
+          # The authoritative home always leads, so sqlplus/lsnrctl can never
+          # resolve out of a stale home the profile happens to still name.
+          PATH: >-
+            {{ prof_path
+               if (path_usable and prof_path.startswith(oracle_home ~ '/bin'))
+               else ((oracle_home ~ '/bin') ~ ':' ~
+                     (prof_path if path_usable
+                      else '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin')) }}
+          LD_LIBRARY_PATH: >-
+            {{ prof_ldp
+               if (ldp_usable and prof_ldp.startswith(oracle_home ~ '/lib'))
+               else ((oracle_home ~ '/lib') ~ ((':' ~ prof_ldp) if ldp_usable else '')) }}
+
+# Runs on every invocation, including the cached path, so no DB action can ever
+# inherit a stale or empty ORACLE_SID.
+- name: "Enforce ORACLE_SID = {{ sap_sid | upper }} on the environment dict"
+  ansible.builtin.set_fact:
+    oracle_env: "{{ oracle_env | combine({'ORACLE_SID': sap_sid | upper}) }}"
+
+# --- Normalised Data Guard role ----------------------------------------------
+# A host is 'standby' only when explicitly marked as such, otherwise 'primary'.
+- name: Normalize database role fact (database_role/sap_db_role -> db_role)
+  ansible.builtin.set_fact:
+    db_role: >-
+      {{ 'standby'
+         if ((database_role is defined and database_role | lower == 'standby') or
+             (sap_db_role is defined and sap_db_role | lower == 'dr'))
+         else 'primary' }}
+
+# --- Post-discovery contract check -------------------------------------------
+- name: Validate the discovered Oracle connection variables
+  ansible.builtin.assert:
+    that:
+      - oracle_sid | length > 0
+      - oracle_sid == (sap_sid | upper)
+      - oracle_home | default('') | length > 0
+      - "'//' not in (oracle_home | default('/'))"
+      - oracle_env is defined
+      - oracle_env is mapping
+      - oracle_env['ORACLE_SID'] == (sap_sid | upper)
+    fail_msg: >-
+      Oracle environment discovery did not produce usable values on
+      {{ inventory_hostname }}:
+      oracle_sid='{{ oracle_sid | default('<undefined>') }}'
+      (expected '{{ sap_sid | upper }}'),
+      oracle_home='{{ oracle_home | default('<undefined>') }}',
+      oracle_env={{ 'defined (dict)' if (oracle_env is defined and oracle_env is mapping) else 'missing or not a dict' }}.
+      A path containing '//' means {{ oracle_profile_path }} exported an empty
+      ORACLE_SID - check it for a non-interactive shell guard, and confirm
+      '{{ sap_sid | upper }}' is present in /etc/oratab.
+    quiet: true
+
+- name: Display resolved Oracle environment facts
+  ansible.builtin.debug:
+    msg:
+      - "host            : {{ inventory_hostname }}"
+      - "database_role   : {{ database_role | default('undefined') | lower }}"
+      - "sap_db_role     : {{ sap_db_role | default('undefined') | lower }}"
+      - "db_role (norm.) : {{ db_role }}"
+      - "sap_sid         : {{ sap_sid }}"
+      - "----------------------------------------"
+      - "ORACLE_SID      : {{ oracle_env.ORACLE_SID }}"
+      - "ORACLE_HOME     : {{ oracle_home }}  (from {{ 'oratab' if oracle_home_oratab | length > 0 else 'profile' }})"
+      - "TNS_ADMIN       : {{ tns_admin }}"
+      - "PATH            : {{ oracle_env.PATH }}"
+      - "LD_LIBRARY_PATH : {{ oracle_env.LD_LIBRARY_PATH }}"
+  when: ansible_verbosity >= 1

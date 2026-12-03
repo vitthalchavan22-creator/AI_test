@@ -1,0 +1,178 @@
+---
+# =============================================================================
+# Oracle Database - Out-of-Place Patch Rollback
+# =============================================================================
+# Switches a patched database BACK to its previous ORACLE_HOME.
+#
+# Required variables
+#   target_platform      : platform identifier used in the host pattern
+#   target_env           : dev | qa | prod
+#   target_sid           : SAP SID, exactly 3 alphanumeric characters
+#   oracle_patch_version : the version being rolled back FROM, e.g. 19.21.0.0
+#   change_number        : change record for the rollback
+#   oracle_rollback_confirm=true : explicit safety gate
+#
+# Optional
+#   oracle_rollback_target_home : override the previous home instead of reading
+#                                 it from the catsbp completion marker
+#   oracle_rollback_manage_sap  : stop/start SAP around the rollback (default true)
+#
+# Example
+#   ansible-playbook -i <inventory> playbooks/oracle_db_patch_rollback.yml \
+#     -e target_platform=galaxy -e target_env=qa -e target_sid=qga \
+#     -e oracle_patch_version=19.21.0.0 -e change_number=CHG0012345 \
+#     -e oracle_rollback_confirm=true
+#
+# Does not restore datafiles - restore from backup if the database is damaged.
+# =============================================================================
+
+# =============================================================================
+# PHASE 0 - VALIDATION (controller only)
+# =============================================================================
+- name: Oracle Rollback - Validate Inputs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  run_once: true
+  tags:
+    - always
+
+  tasks:
+    - name: Validate required variables
+      ansible.builtin.assert:
+        that:
+          - target_platform is defined
+          - target_platform | trim | length > 0
+          - target_env is defined
+          - target_env in ['dev', 'qa', 'prod']
+          - target_sid is defined
+          - target_sid | string | length == 3
+          - target_sid | string is match('^[A-Za-z][A-Za-z0-9]{2}$')
+          - oracle_patch_version is defined
+          - oracle_patch_version | string is match('^[0-9]+(\.[0-9]+){1,4}$')
+          - change_number is defined
+          - change_number | string | trim | length > 0
+        fail_msg: >-
+          Rollback requires target_platform, target_env (dev|qa|prod),
+          target_sid (3 chars), oracle_patch_version (the version being rolled
+          back FROM) and change_number.
+        success_msg: "Rollback inputs validated."
+        quiet: true
+
+    - name: Require the explicit rollback confirmation flag
+      ansible.builtin.assert:
+        that:
+          - oracle_rollback_confirm is defined
+          - oracle_rollback_confirm | bool
+        fail_msg: >-
+          This playbook takes the database DOWN and switches ORACLE_HOME.
+          Re-run with -e oracle_rollback_confirm=true to proceed.
+        success_msg: "Rollback confirmed."
+        quiet: true
+
+    # An unmatched host pattern only warns and exits 0 - assert the group here.
+    - name: Assert the target host group exists and is populated
+      ansible.builtin.assert:
+        that:
+          - oracle_db_host_group in groups
+          - groups[oracle_db_host_group] | default([]) | length > 0
+        fail_msg: >-
+          Inventory group '{{ oracle_db_host_group }}' does not exist or is
+          empty. Check target_platform / target_env / target_sid against your
+          inventory.
+        success_msg: >-
+          Target group '{{ oracle_db_host_group }}' resolves to
+          {{ groups[oracle_db_host_group] | default([]) | length }} host(s).
+        quiet: true
+      vars:
+        oracle_db_host_group: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+
+    - name: Display rollback summary
+      ansible.builtin.debug:
+        msg:
+          - "================================================"
+          - "  Oracle OOP Patch ROLLBACK                     "
+          - "================================================"
+          - "Target Platform  : {{ target_platform }}"
+          - "Target Env       : {{ target_env }}"
+          - "Target SID       : {{ target_sid | upper }}"
+          - "Target Hosts     : {{ groups['sap_' ~ target_platform ~ '_' ~ target_env ~ '_' ~ (target_sid | lower) ~ '_db'] | default([]) | join(', ') }}"
+          - "Rolling back FROM: Oracle {{ oracle_patch_version }}"
+          - "Rolling back TO  : {{ oracle_rollback_target_home | default('the previous_home recorded in the catsbp marker') }}"
+          - "Change Number    : {{ change_number }}"
+          - "SAP handling     : {{ 'stop before / start after' if (oracle_rollback_manage_sap | default(true) | bool) else 'not managed here' }}"
+          - "DOWNTIME         : YES"
+          - "================================================"
+
+# Stop SAP. Skip with -e oracle_rollback_manage_sap=false when SAP is already
+# down from the failed patching run.
+- name: SAP Stop - Rollback Phase
+  ansible.builtin.import_playbook: sap_stop.yml
+  when: oracle_rollback_manage_sap | default(true) | bool
+  tags:
+    - rollback
+    - sap_stop
+
+# =============================================================================
+# PHASE 1 - ROLL THE ORACLE HOME BACK
+# =============================================================================
+- name: Oracle Database - Roll Back to the Previous ORACLE_HOME
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: true
+  gather_subset:
+    - min
+    - env
+  any_errors_fatal: true
+  # One host at a time: never switch a primary and its standby concurrently.
+  serial: "{{ oracle_patching_serial | default(1) }}"
+  vars_files:
+    - ../vars/oracle_patching_common.yml
+  vars:
+    sap_sid: "{{ target_sid | upper }}"
+  tags:
+    - rollback
+
+  tasks:
+    - name: Roll the Oracle home back
+      ansible.builtin.include_role:
+        name: oracle_db_patching
+        tasks_from: rollback_home.yml
+        apply:
+          tags:
+            - rollback
+
+- name: SAP Start - Rollback Phase
+  ansible.builtin.import_playbook: sap_start.yml
+  when: oracle_rollback_manage_sap | default(true) | bool
+  tags:
+    - rollback
+    - sap_start
+
+# =============================================================================
+# PHASE 2 - POST-ROLLBACK VALIDATION
+# =============================================================================
+- name: Oracle Database - Post-Rollback Validation
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: true
+  gather_subset:
+    - min
+    - env
+  any_errors_fatal: true
+  vars_files:
+    - ../vars/oracle_patching_common.yml
+  vars:
+    sap_sid: "{{ target_sid | upper }}"
+  tags:
+    - rollback
+    - postcheck
+
+  tasks:
+    # Resolves ORACLE_HOME from the oracle profile, which the rollback has
+    # already repointed at the previous home.
+    - name: Oracle instance and Data Guard healthcheck
+      ansible.builtin.include_role:
+        name: db_healthcheck

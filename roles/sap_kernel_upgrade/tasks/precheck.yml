@@ -1,0 +1,67 @@
+############################################################
+# Task: Retrieve current central kernel version (pre-upgrade)
+############################################################
+#- name: Get central kernel version (with SAP environment)
+#  shell: |
+#    source ~/.profile   # Load SAP environment variables
+#
+#    # Choose correct executable based on deployment type
+#    {{
+#      sapmnt_kernel_dir + '/disp+work -version'
+#      if not is_webdisp
+#      else sapmnt_kernel_dir + '/sapwebdisp -v'
+#    }}
+#
+#  register: kernel_before          # Store current kernel output
+#  changed_when: false              # Read-only operation
+#  become: true
+#  become_user: "{{ sap_adm_user }}"  # Execute as SAP admin user
+
+- name: Get ABAP central kernel version (with SAP environment)
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/disp+work -version'
+    }}
+  register: kernel_before
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "abap"
+
+- name: Get JAVA central kernel version (with SAP environment)
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/jstart -version'
+    }}
+  register: kernel_before
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "java"
+
+- name: Get WD central kernel version (with SAP environment)
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/sapwebdisp -v'
+    }}
+  register: kernel_before
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "wd"
+
+############################################################
+# Task: Display current kernel version
+############################################################
+- name: Show captured kernel version output
+  debug:
+    var: kernel_before             # Print kernel version for verification

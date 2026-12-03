@@ -1,0 +1,13 @@
+# Master validation workflow for SAP kernel consistency
+
+# Step 1: Retrieve and store central kernel version
+- import_tasks: central_kernel.yml
+  # Captures kernel version from central SAP kernel directory
+
+# Step 2: Validate SYS kernel and synchronize if needed
+- import_tasks: sys_validation.yml
+  # Compares SYS kernel with central kernel and runs sapcpe if mismatch
+
+# Step 3: Validate all SAP instances
+- import_tasks: instance_validation.yml
+  # Discovers all instances and validates each individually

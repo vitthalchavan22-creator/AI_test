@@ -1,0 +1,80 @@
+-- ===========================================================================
+-- Rendered by roles/oracle_db_patching/tasks/oracle_run_catsbp.yml
+-- Post-catsbp verification. Emits machine-readable KEY=VALUE lines that the
+-- role parses with regex_search, plus a human-readable spool file.
+--
+-- ROLE GATING (ground rule)
+--   catsbp_verify_primary = true  -> full verification (primary)
+--   catsbp_verify_primary = false -> dr/standby: instance + database + Data
+--                                    Guard sync only. dba_registry,
+--                                    dba_registry_sqlpatch and the
+--                                    invalid-objects-by-owner/type breakdown
+--                                    are NEITHER RUN NOR DISPLAYED - they are
+--                                    data-dictionary reads that a MOUNTED
+--                                    standby cannot serve (ORA-01219).
+-- ===========================================================================
+SET LINESIZE 300
+SET PAGESIZE 0
+SET FEEDBACK OFF
+SET HEADING OFF
+SET TRIMSPOOL ON
+SET VERIFY OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+CONNECT / AS SYSDBA
+
+-- Machine-readable block (parsed by Ansible - keep the KEY=VALUE format)
+{% include '_common_counters.sql.j2' %}
+
+-- Human-readable detail
+SPOOL {{ verify_spool_file }}
+
+SET HEADING ON
+SET PAGESIZE 200
+
+PROMPT ==== instance ====
+SELECT instance_name, host_name, status, version_full, startup_time
+  FROM v$instance;
+
+PROMPT ==== database ====
+SELECT name, open_mode, database_role, log_mode FROM v$database;
+{% if catsbp_verify_primary | default(true) %}
+
+PROMPT ==== dba_registry (non-VALID first) ====
+SELECT comp_id, comp_name, version, status
+  FROM dba_registry
+ ORDER BY CASE WHEN status = 'VALID' THEN 1 ELSE 0 END, comp_id;
+
+PROMPT ==== dba_registry_sqlpatch (last 10) ====
+SELECT * FROM (
+  SELECT action_time, patch_id, action, status, description
+    FROM dba_registry_sqlpatch
+   ORDER BY action_time DESC
+) WHERE ROWNUM <= 10;
+
+PROMPT ==== invalid objects by owner/type ====
+SELECT owner, object_type, COUNT(*) AS cnt
+  FROM dba_objects
+ WHERE status = 'INVALID'
+ GROUP BY owner, object_type
+ ORDER BY cnt DESC;
+{% else %}
+
+PROMPT ==== Data Guard sync (standby) ====
+-- Same source the db_healthcheck role uses (templates/standby_gap.sql.j2), so
+-- the two never disagree about what "in sync" means.
+SELECT 'APPLY_LAG='      || NVL((SELECT value FROM v$dataguard_stats WHERE name = 'apply lag'), 'N/A') ||
+       '|TRANSPORT_LAG=' || NVL((SELECT value FROM v$dataguard_stats WHERE name = 'transport lag'), 'N/A') ||
+       '|RECOVERY_MODE=' || NVL((SELECT recovery_mode FROM v$archive_dest_status WHERE dest_id = 2), 'N/A')
+  FROM dual;
+
+PROMPT ==== managed recovery process ====
+SELECT process, status, thread#, sequence# FROM v$managed_standby
+ WHERE process LIKE 'MRP%' OR process LIKE 'RFS%';
+
+PROMPT ==== dba_registry / sqlpatch / invalid objects ====
+PROMPT SKIPPED - dr host: data-dictionary checks are primary-only by design.
+{% endif %}
+
+SPOOL OFF
+EXIT 0

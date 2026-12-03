@@ -1,0 +1,23 @@
+---
+# =============================================================================
+# roles/oracle_db_patching/tasks/prepare_logdir.yml
+# =============================================================================
+# M3 (deduplication): this identical task appeared in oracle_run_catsbp.yml,
+# db_postcheck.yml and rollback_home.yml. Defined once here and included by all
+# three, so the ownership and mode of the patch log directory cannot drift
+# between the phases that write into it.
+#
+# Include with:
+#   - name: Ensure the patch log directory exists
+#     ansible.builtin.include_tasks: prepare_logdir.yml
+# =============================================================================
+
+- name: "Ensure the patch log directory {{ oracle_patch_log_dir }} exists"
+  ansible.builtin.file:
+    path: "{{ oracle_patch_log_dir }}"
+    state: directory
+    owner: "{{ oracle_user | default('oracle') }}"
+    group: "{{ oracle_dba_group | default('dba') }}"
+    mode: "0750"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"

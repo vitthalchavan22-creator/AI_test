@@ -1,0 +1,19 @@
+---
+sap_system_catalog:
+  - platform: lama
+    environment: dev
+    sid: DLM
+    db_type: oracle
+    group_prefix: sap_lama_dev_dlm
+    business_owner: SAP Basis
+    technical_owner: SAP Basis
+    criticality: low
+
+  - platform: lama
+    environment: prod
+    sid: PLM
+    db_type: oracle
+    group_prefix: sap_lama_prod_plm
+    business_owner: SAP Basis
+    technical_owner: SAP Basis
+    criticality: medium

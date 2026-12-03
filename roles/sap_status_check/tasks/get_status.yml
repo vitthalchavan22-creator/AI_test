@@ -1,0 +1,4 @@
+---
+- name: Execute sapcontrol via role
+  ansible.builtin.include_role:
+    name: community.sap_operations.sap_control

@@ -1,0 +1,68 @@
+all:
+  children:
+    sap_all:
+      children:
+        sap_lama:
+          children:
+            sap_lama_prod:
+              children:
+                sap_lama_prod_plm:
+                  children:
+                    # sap_lama_prod_plm_db:
+                    #   hosts:
+                    #     dbplm.kenvue.com:
+                    #       sap_sid: PLM
+                    #       sap_component_type: db
+                    #       sap_db_type: oracle
+                    #       sap_host_role: oracle_db
+
+
+                    sap_lama_prod_plm_ascs:
+                      hosts:
+                        csplm.kenvue.com:
+                          sap_sid: PLM
+                          sap_component_type: nw
+                          sap_host_role: ascs
+                          sap_system_type: java
+
+                    sap_lama_prod_plm_pas:
+                      hosts:
+                        asplm00.kenvue.com:
+                          sap_sid: PLM
+                          sap_component_type: nw
+                          sap_host_role: pas
+                          sap_system_type: java
+
+                    sap_lama_prod_plm_aas:
+                      hosts:
+                        asplm01.kenvue.com:
+                          sap_sid: PLM
+                          sap_component_type: nw
+                          sap_host_role: aas
+                          sap_system_type: java
+
+                sap_lama_prod_dlm:
+                  children:
+                    sap_lama_prod_dlm_ascs:
+                      hosts:
+                        csdlma.kenvue.com:
+                          sap_component_type: nw
+                          sap_host_role: ascs
+                          sap_sid: DLM
+                          sap_system_type: java
+
+                    sap_lama_prod_dlm_pas:
+                      hosts:
+                        asdlm00a.kenvue.com:
+                          sap_component_type: nw
+                          sap_host_role: pas
+                          sap_sid: DLM
+                          sap_system_type: java
+
+                    sap_lama_prod_dlm_aas:
+                      hosts:
+                        asdlm01a.kenvue.com:
+                          sap_component_type: nw
+                          sap_host_role: aas
+                          sap_sid: DLM
+                          sap_system_type: java

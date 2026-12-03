@@ -1,0 +1,6 @@
+---
+sap_control_function_map:
+  nw:
+    start: start_all_nw
+    stop: stop_all_nw
+    restart: restart_all_nw

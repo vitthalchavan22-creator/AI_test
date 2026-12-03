@@ -1,0 +1,212 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/tasks/main.yml
+# =============================================================================
+# SINGLE ENTRY POINT for Oracle database start/stop operations.
+#
+# Merged from db_listener_ctl (validation + routing), oem_blackout (blackout
+# routing) and oracle_env_facts (environment discovery).
+#
+# Two invocation modes
+# --------------------
+# 1. DB mode (normal):  db_action=start|stop
+#      env discovery -> [blackout start] -> stop.yml
+#      env discovery -> start.yml -> [blackout stop]
+#    The blackout steps only run when manage_oem_blackout=true; the bracketing
+#    order reproduces exactly what ora_sap_start_stop_lifecycle.yml used to do
+#    with separate oem_blackout plays.
+#
+# 2. Blackout-only mode (backwards compatible): call the role with
+#    blackout_action=start|stop and NO db_action.
+#
+# Failure handling (phase E / review item H2)
+# -------------------------------------------
+# The blackout + database sequence runs inside block/rescue/always so that a
+# failure can never leave the operator guessing:
+#   rescue  - collect diagnostics, report (or optionally lift) the blackout,
+#             then re-raise the failure with full context
+#   always  - print the end state of the instance, listener and blackout
+#
+# Required variables (DB mode)
+#   db_action     - 'start' or 'stop' (case-insensitive)
+# From inventory
+#   sap_sid, sap_db_role (or database_role) - already present in the existing
+#   production inventory; nothing new is required.
+# Discovered automatically
+#   oracle_sid, oracle_home, oracle_env, db_role  - see env_facts.yml
+#
+# Tags
+#   always            - validation
+#   oracle_env        - environment discovery
+#   oracle_start_stop - start/stop tasks
+#   oracle_startup / oracle_shutdown - per-direction
+#   oem_blackout      - blackout tasks
+# =============================================================================
+
+# --- Mode selection ---------------------------------------------------------
+- name: Determine which mode this role was invoked in
+  ansible.builtin.set_fact:
+    oracle_task_mode: >-
+      {{ 'blackout'
+         if (db_action is not defined or (db_action | lower) not in ['start', 'stop'])
+            and ((blackout_action | default('unset') | lower) in ['start', 'stop'])
+         else 'database' }}
+    oracle_blackout_started: false
+  tags: [always]
+
+# --- Input validation -------------------------------------------------------
+- name: Validate db_action is defined and has a supported value
+  ansible.builtin.assert:
+    that:
+      - db_action is defined
+      - db_action | lower in ['start', 'stop']
+    fail_msg: >-
+      db_action must be 'start' or 'stop' (case-insensitive).
+      Got: '{{ db_action | default('<undefined>') }}'
+    quiet: true
+  when: oracle_task_mode == 'database'
+  tags: [always]
+
+# --- Oracle environment discovery -------------------------------------------
+# Outside the protected block on purpose: if discovery itself fails there is no
+# environment to run diagnostics with, and nothing has been changed yet.
+- name: Discover the Oracle environment for this host
+  ansible.builtin.include_tasks:
+    file: env_facts.yml
+    apply:
+      tags: [oracle_env]
+  when: oracle_task_mode == 'database'
+  tags: [oracle_env]
+
+# ============================================================================
+# PROTECTED SEQUENCE - blackout + database action
+# ============================================================================
+- name: "Oracle database {{ db_action | default('n/a') | upper }} with failure handling"
+  when: oracle_task_mode == 'database'
+  block:
+
+    # --- OEM blackout START - before a shutdown ---------------------------------
+    - name: Start OEM blackout before the database shutdown
+      ansible.builtin.include_tasks:
+        file: blackout.yml
+        apply:
+          tags: [oem_blackout]
+      vars:
+        blackout_action: start
+      when:
+        - manage_oem_blackout | bool
+        - db_action | lower == 'stop'
+      tags: [oem_blackout]
+
+    - name: Record that a blackout is now active
+      ansible.builtin.set_fact:
+        oracle_blackout_started: true
+      when:
+        - manage_oem_blackout | bool
+        - db_action | lower == 'stop'
+      tags: [oem_blackout]
+
+    # --- Database + listener STOP / START ---------------------------------------
+    # Mutual exclusion: db_action can only hold one value and the assert above
+    # guarantees it is 'start' or 'stop', so exactly one file is included.
+    - name: "Include {{ db_action | upper }} tasks"
+      ansible.builtin.include_tasks:
+        file: "{{ db_action | lower }}.yml"
+        apply:
+          tags: [oracle_start_stop]
+      tags: [oracle_start_stop]
+
+    # --- OEM blackout STOP - after a startup ------------------------------------
+    - name: Stop OEM blackout after the database startup
+      ansible.builtin.include_tasks:
+        file: blackout.yml
+        apply:
+          tags: [oem_blackout]
+      vars:
+        blackout_action: stop
+      when:
+        - manage_oem_blackout | bool
+        - db_action | lower == 'start'
+      tags: [oem_blackout]
+
+  # ==========================================================================
+  # RESCUE - evidence first, then a loud, actionable failure
+  # ==========================================================================
+  rescue:
+    - name: "FAILURE | Collect diagnostics"
+      ansible.builtin.include_tasks: diagnostics.yml
+      when: oracle_collect_diagnostics_on_failure | bool
+
+    # Opt-in only. Default false: a failed maintenance should normally STAY
+    # blacked out while somebody investigates - auto-lifting would page the
+    # on-call team about a database we already know is broken.
+    - name: "FAILURE | Lift the OEM blackout (opt-in)"
+      ansible.builtin.include_tasks: blackout.yml
+      vars:
+        blackout_action: stop
+      when:
+        - manage_oem_blackout | bool
+        - oracle_blackout_lift_on_failure | bool
+
+    - name: "FAILURE | Report the OEM blackout state"
+      ansible.builtin.debug:
+        msg: >-
+          OEM blackout '{{ blackout_name }}' on {{ inventory_hostname }} is
+          {{ 'STILL ACTIVE - monitoring is suppressed. Lift it manually when the
+             database is healthy:  sudo -u ' ~ oem_agent_user ~ ' ' ~ oem_agent_home ~
+             '/bin/emctl stop blackout ' ~ blackout_name
+             if not (oracle_blackout_lift_on_failure | bool)
+             else 'been lifted automatically (oracle_blackout_lift_on_failure=true).' }}
+      when:
+        - manage_oem_blackout | bool
+        - db_action | lower == 'stop' or (oracle_blackout_started | bool)
+
+    - name: "FAILURE | Re-raise with context"
+      ansible.builtin.fail:
+        msg: >-
+          Oracle {{ db_action | upper }} FAILED on {{ inventory_hostname }}
+          (SID {{ oracle_sid | default(sap_sid) | default('unknown') }},
+          role {{ db_role | default('unknown') }}).
+          Diagnostics were printed above.
+          {{ 'The OEM blackout is still active - see the previous task.'
+             if (manage_oem_blackout | bool) and not (oracle_blackout_lift_on_failure | bool)
+             else '' }}
+
+  # ==========================================================================
+  # ALWAYS - end state, success or failure
+  # ==========================================================================
+  always:
+    - name: "End state of {{ oracle_sid | default(sap_sid) | default('the instance') }}"
+      ansible.builtin.shell: |
+        set -o pipefail
+        pgrep -f "ora_pmon_{{ oracle_sid }}" >/dev/null 2>&1 && echo "UP" || echo "DOWN"
+      args:
+        executable: /bin/bash
+      become: true
+      become_user: "{{ oracle_user }}"
+      register: oracle_end_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "Summary"
+      ansible.builtin.debug:
+        msg:
+          - "host            : {{ inventory_hostname }}"
+          - "action          : {{ db_action | upper }}"
+          - "SID             : {{ oracle_sid | default(sap_sid) | default('unknown') }}"
+          - "role            : {{ db_role | default('unknown') }}"
+          - "instance now    : {{ oracle_end_state.stdout | default('unknown') | trim }}"
+          - "listeners       : {{ listener_names.stdout_lines | default(['none discovered']) }}"
+          - "OEM blackout    : {{ 'NOT APPLIED - agent error, monitoring unchanged (see warning above)'
+                                   if (oem_blackout_failed | default(false) | bool)
+                                   else ('managed by this run' if (manage_oem_blackout | bool) else 'not managed here') }}"
+
+# --- Blackout-only mode (legacy oem_blackout role invocation) ---------------
+- name: Manage OEM blackout only (no database action requested)
+  ansible.builtin.include_tasks:
+    file: blackout.yml
+    apply:
+      tags: [oem_blackout]
+  when: oracle_task_mode == 'blackout'
+  tags: [oem_blackout]

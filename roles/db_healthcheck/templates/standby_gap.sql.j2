@@ -1,0 +1,9 @@
+SET HEADING OFF
+SET FEEDBACK OFF
+SET PAGESIZE 0
+SET LINESIZE 200
+SELECT 'APPLY_LAG:'     || NVL((SELECT value FROM v$dataguard_stats WHERE name='apply lag'),'N/A') ||
+       '|TRANSPORT_LAG:'|| NVL((SELECT value FROM v$dataguard_stats WHERE name='transport lag'),'N/A') ||
+       '|RECOVERY_MODE:'|| NVL((SELECT recovery_mode FROM v$archive_dest_status WHERE dest_id=2),'N/A')
+FROM dual;
+EXIT;

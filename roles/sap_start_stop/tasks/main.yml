@@ -1,0 +1,70 @@
+---
+- name: Validate inputs
+  ansible.builtin.assert:
+    that:
+      - operation in ['start', 'stop']
+      - component in ['db', 'ascs', 'ers', 'pas', 'aas', 'wd']
+
+# Optional DB type validation
+- name: Validate DB type if provided
+  ansible.builtin.assert:
+    that:
+      - sap_db_type in ['hana', 'oracle']
+  when: sap_db_type is defined
+
+- debug:
+    msg:
+      sap_control_scope_sid: "{{ sap_control_scope_sid | default('UNDEFINED') }}"
+      db_sid: "{{ db_sid | default('UNDEFINED') }}"
+
+# Determine SAP control function
+- name: Set SAP control function
+  ansible.builtin.set_fact:
+    sap_control_function: >-
+      {%- if component == 'db' and sap_db_type is defined and sap_db_type == 'hana' and operation == 'start' -%}
+      start_sap_hana
+      {%- elif component == 'db' and sap_db_type is defined and sap_db_type == 'hana' and operation == 'stop' -%}
+      stop_sap_hana
+      {%- elif component in ['ascs','ers','pas','aas','wd'] and operation == 'start' -%}
+      start_all_nw
+      {%- elif component in ['ascs','ers','pas','aas','wd'] and operation == 'stop' -%}
+      stop_all_nw
+      {%- endif -%}
+
+# Skip DB cleanly if not defined
+- name: Skip DB operation if not applicable
+  ansible.builtin.debug:
+    msg: "Skipping DB (sap_db_type not provided or not needed)"
+  when:
+    - component == 'db'
+    - sap_control_function | length == 0
+
+# Ensure function exists if required
+- name: Validate function
+  ansible.builtin.assert:
+    that:
+      - sap_control_function | length > 0
+  when: not (component == 'db' and sap_control_function | length == 0)
+
+# Execute SAP control
+- name: Execute SAP control
+  block:
+    - name: Run sap_control
+      ansible.builtin.include_role:
+        name: community.sap_operations.sap_control
+      vars:
+        sap_control_sid: "{{ sap_control_scope_sid | default(omit) }}"
+  when: sap_control_function | trim | length > 0
+
+# Map operation -> db_action (kept for any downstream/templated logic)
+- name: Set db_action from operation
+  ansible.builtin.set_fact:
+    db_action: "{{ operation | default('') }}"
+
+- name: Validate db_action
+  ansible.builtin.assert:
+    that:
+      - (db_action | lower) in ['start', 'stop']
+    fail_msg: "db_action must be 'start' or 'stop'. Got: {{ db_action | default('undefined') }}"
+    quiet: true
+  when: db_action | length > 0

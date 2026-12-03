@@ -1,0 +1,132 @@
+---
+# =============================================================================
+# roles/oracle_db_patching/tasks/shutdown_db.yml
+# =============================================================================
+# Stop the listener and then the instance, from an explicitly named
+# ORACLE_HOME, and SKIP whichever of the two is already stopped.
+#
+# Confirmed decision: oracle_run_catsbp.yml step 2 (shutdown before the home
+# switch) and step 12 (stop everything before handing off to sap_start.yml)
+# both include THIS file, so the two can never disagree about shutdown order,
+# shutdown mode, or what "already down" means. Same deduplication convention
+# as prepare_logdir.yml / wait_instance_down.yml / read_invalid_baseline.yml.
+#
+# Include with:
+#   - name: "CATSBP | Shut the instance down from the current home"
+#     ansible.builtin.include_tasks: shutdown_db.yml
+#     vars:
+#       shutdown_sid: "{{ oracle_catsbp_sid }}"
+#       shutdown_home: "{{ oracle_catsbp_current_home }}"
+#       shutdown_label: "pre-patch"
+#
+# Required:
+#   shutdown_sid    ORACLE_SID to stop
+#   shutdown_home   ORACLE_HOME whose binaries drive the stop
+# Optional:
+#   shutdown_label            free text used in task names / messages
+#   shutdown_mode             defaults to oracle_catsbp_shutdown_mode
+#   shutdown_manage_listener  defaults to oracle_catsbp_manage_listener
+# =============================================================================
+
+- name: "SHUTDOWN | Check whether the instance is still running: {{ shutdown_label | default('db') ~ ' / ' ~ shutdown_sid }}"
+  # RULE: the pattern's first character MUST stay bracketed. `pgrep -f` also
+  # scans the command line of the /bin/bash -c wrapper that Ansible uses to run
+  # this very task, so an unbracketed "ora_pmon_<SID>" always matches itself and
+  # every host looks like it still has a running instance - which would defeat
+  # the "already stopped, skip the shutdown" behaviour below. Verified.
+  ansible.builtin.shell: |
+    set -o pipefail
+    pgrep -f "[o]ra_pmon_{{ shutdown_sid }}" || true
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  register: shutdown_pmon_check
+  changed_when: false
+  check_mode: false
+
+- name: "SHUTDOWN | Check whether the listener is still running - {{ shutdown_label | default('db') }}"
+  ansible.builtin.shell: |
+    set -o pipefail
+    . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+    lsnrctl status {{ oracle_listener_name | default('LISTENER') }} >/dev/null 2>&1 && echo RUNNING || echo STOPPED
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  environment:
+    ORACLE_HOME: "{{ shutdown_home }}"
+    ORACLE_SID: "{{ shutdown_sid }}"
+    PATH: "{{ shutdown_home }}/bin:{{ ansible_env.PATH }}"
+  register: shutdown_lsnr_check
+  changed_when: false
+  check_mode: false
+  when: shutdown_manage_listener | default(oracle_catsbp_manage_listener) | bool
+
+- name: "SHUTDOWN | Nothing to do, instance and listener already stopped: {{ shutdown_label | default('db') ~ ' / ' ~ shutdown_sid }}"
+  ansible.builtin.debug:
+    msg: >-
+      {{ shutdown_sid }} on {{ inventory_hostname }} is already down (no
+      ora_pmon_{{ shutdown_sid }} process) and the listener is not running -
+      skipping the shutdown entirely.
+  when:
+    - shutdown_pmon_check.stdout | trim | length == 0
+    - "'RUNNING' not in (shutdown_lsnr_check.stdout | default('STOPPED'))"
+
+- name: "SHUTDOWN | Stop the listener: {{ shutdown_label | default('db') ~ ' / ' ~ shutdown_home }}"
+  ansible.builtin.shell: |
+    set -o pipefail
+    . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+    lsnrctl stop {{ oracle_listener_name | default('LISTENER') }} 2>&1
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  environment:
+    ORACLE_HOME: "{{ shutdown_home }}"
+    ORACLE_SID: "{{ shutdown_sid }}"
+    PATH: "{{ shutdown_home }}/bin:{{ ansible_env.PATH }}"
+  register: shutdown_lsnr_stop
+  # rc 1 = "no listener / already down" - not an error for a stop action.
+  failed_when:
+    - shutdown_lsnr_stop.rc != 0
+    - "'TNS-01101' not in shutdown_lsnr_stop.stdout"
+    - "'No listener' not in shutdown_lsnr_stop.stdout"
+  changed_when: "'successfully' in (shutdown_lsnr_stop.stdout | lower)"
+  when:
+    - shutdown_manage_listener | default(oracle_catsbp_manage_listener) | bool
+    - "'RUNNING' in (shutdown_lsnr_check.stdout | default(''))"
+
+- name: "SHUTDOWN | Shut the instance down: {{ shutdown_label | default('db') ~ ' / ' ~ (shutdown_mode | default(oracle_catsbp_shutdown_mode) | upper) }}"
+  ansible.builtin.shell: |
+    set -o pipefail
+    . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+    sqlplus -s /nolog <<'EOSQL' 2>&1
+    CONNECT / AS SYSDBA
+    SHUTDOWN immediate;
+    !sleep 30
+    EXIT 0
+    EOSQL
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  environment:
+    ORACLE_HOME: "{{ shutdown_home }}"
+    ORACLE_SID: "{{ shutdown_sid }}"
+    PATH: "{{ shutdown_home }}/bin:{{ ansible_env.PATH }}"
+  register: shutdown_instance
+  # ORA-01034 = instance already down: acceptable for a shutdown step.
+  failed_when:
+    - shutdown_instance.rc != 0
+    - "'ORA-01034' not in shutdown_instance.stdout"
+  changed_when: "'ORA-01034' not in shutdown_instance.stdout"
+  async: "{{ oracle_catsbp_shutdown_timeout | int }}"
+  poll: 15
+  when: shutdown_pmon_check.stdout | trim | length > 0
+
+- name: "SHUTDOWN | Wait for the instance to be down - {{ shutdown_label | default('db') }}"
+  ansible.builtin.include_tasks: wait_instance_down.yml
+  vars:
+    instance_down_sid: "{{ shutdown_sid }}"
+  when: shutdown_pmon_check.stdout | trim | length > 0

@@ -1,0 +1,17 @@
+---
+# become_user for this role is ALWAYS monora (OEM agent owner).
+oem_agent_home: "/oem/agent13c/agent_inst"
+
+# 'start' or 'stop' — must be passed in explicitly as extra var 'action'
+# (from the AWX survey or -e action=start|stop). No default action is
+# assumed — same safety pattern as db_action in db_listener_ctl — so a
+# forgotten 'action' var fails the assert in tasks/main.yml instead of
+# silently starting a blackout.
+blackout_action: "unset"
+
+# Default blackout name: one per host (node-level blackout silences every
+# target monitored by the agent on that node, which is what we want while
+# we bounce the DB + listener). Override via survey if you want a shared
+# blackout name across a maintenance window spanning multiple hosts.
+blackout_name: "BO_{{ sap_sid | default(inventory_hostname) }}"
+blackout_reason: "Planned DB/Listener maintenance via AWX"

@@ -1,0 +1,9 @@
+# RDBMS environment
+# @(#) $Id: //bas/721_REL/src/krn/tpls/ind/DBSRC.CSH#1 $ SAP
+# derive SAP_SID (uppercase) from the sap_sid variable passed in
+setenv SAP_SID `echo $sap_sid | tr '[:lower:]' '[:upper:]'`
+if ( -e $HOME/.dbenv_`hostname`.csh ) then 
+   source $HOME/.dbenv_`hostname`.csh
+else if ( -e $HOME/.dbenv.csh ) then  
+   source $HOME/.dbenv.csh
+endif

@@ -1,0 +1,37 @@
+---
+# =============================================================================
+# roles/oracle_db_patching/handlers/main.yml
+# =============================================================================
+# The role had no handlers file. oracle_run_catsbp.yml needs an end-of-play
+# hook that runs once after a successful patch; with force_handlers: true in
+# the playbook it still fires when a later host in the batch fails.
+#
+# NOTE: include_role / import_role are NOT valid handler actions in modern
+# ansible-core ("Using 'ansible.builtin.include_role' as a handler is not
+# supported"). The post-patch healthcheck is therefore invoked as a regular
+# task from db_postcheck.yml, and handlers only do lightweight bookkeeping.
+# =============================================================================
+
+- name: Log oracle patch completion
+  ansible.builtin.lineinfile:
+    path: "{{ oracle_patch_log_dir }}/patch_history.log"
+    line: >-
+      {{ ansible_date_time.iso8601 }} | {{ inventory_hostname }} |
+      SID={{ sap_sid | upper }} | version={{ oracle_patch_version }} |
+      change={{ change_number | default('N/A') }} |
+      home={{ oracle_target_home }} | result=SUCCESS
+    create: true
+    owner: "{{ oracle_user | default('oracle') }}"
+    group: "{{ oracle_dba_group | default('dba') }}"
+    mode: "0640"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  listen: "oracle patch completed"
+
+- name: Announce oracle patch completion
+  ansible.builtin.debug:
+    msg: >-
+      Oracle {{ oracle_patch_version }} patch completed on {{ inventory_hostname }}
+      for SID {{ sap_sid | upper }} (change {{ change_number | default('N/A') }}).
+      Audit entry written to {{ oracle_patch_log_dir }}/patch_history.log.
+  listen: "oracle patch completed"

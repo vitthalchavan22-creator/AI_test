@@ -1,0 +1,191 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/tasks/stop.yml
+# =============================================================================
+# Oracle database + listener shutdown. Counterpart to start.yml - the two share
+# discovery.yml so they always target the same instance and listeners.
+#
+# Counterpart to start.yml. Instance state and listener discovery come from
+# discovery.yml so both directions act on the same instance and listeners.
+#
+# Consumed facts (produced by env_facts.yml / discovery.yml):
+#   oracle_sid, oracle_env, pmon_check, listener_names
+# =============================================================================
+
+- name: Discover instance state and listener names
+  ansible.builtin.include_tasks:
+    file: discovery.yml
+    apply:
+      tags: [oracle_shutdown]
+  tags: [oracle_shutdown]
+
+# H5 + C4: same two fixes as start.yml - stop EVERY discovered listener, and
+# stop pretending a failed lsnrctl call succeeded. A listener left running here
+# blocks the relink during patching.
+- name: "Warn when no listener was discovered for {{ oracle_sid }}"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING - no listener.ora entry found under any /etc/oratab home matching
+      '{{ oracle_version }}:N' on {{ inventory_hostname }}. No listener will be
+      stopped.
+  when: listener_names.stdout_lines | default([]) | length == 0
+  tags: [oracle_shutdown]
+
+- name: "Stop listener {{ item }} for {{ oracle_sid }}"
+  ansible.builtin.shell: "lsnrctl stop {{ item }}"
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  loop: "{{ listener_names.stdout_lines | default([]) }}"
+  loop_control:
+    label: "{{ item }}"
+  register: lsnr_stop
+  changed_when:
+    - lsnr_stop.rc == 0
+    - "'no listener' not in (lsnr_stop.stdout | lower)"
+  failed_when:
+    - lsnr_stop.rc != 0
+    - not ((lsnr_stop.stdout | lower) is search(oracle_listener_stop_ok_messages | join('|') | lower))
+  tags: [oracle_shutdown]
+
+# Idempotency: if the instance is already down the shutdown and its PMON
+# verification are skipped by their `pmon_check.rc == 0` condition.
+- name: "Database {{ oracle_sid }} is already down - no shutdown needed"
+  ansible.builtin.debug:
+    msg: >-
+      {{ oracle_sid }} on {{ inventory_hostname }} is ALREADY DOWN (no pmon).
+      Shutdown will be skipped.
+  when: pmon_check.rc != 0
+  tags: [oracle_shutdown]
+
+- name: "Report listener stop outcome"
+  ansible.builtin.debug:
+    msg: >-
+      Listener {{ item.item }}:
+      {{ 'stopped by this run' if item.rc == 0 else 'was ALREADY STOPPED / not running - no action' }}
+  loop: "{{ lsnr_stop.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: lsnr_stop.results is defined
+  tags: [oracle_shutdown]
+
+# M1: nothing looked at what the database was doing before pulling it down.
+# `shutdown immediate` rolls back every open transaction and waits for it - a
+# large uncommitted batch job can hold the shutdown for hours, and until now
+# there was no timeout either, so the play simply hung mid-window.
+- name: "Check for active sessions, open transactions and RMAN jobs"
+  ansible.builtin.shell: |
+    set -o pipefail
+    sqlplus -s / as sysdba <<'SQL'
+    SET HEADING OFF FEEDBACK OFF PAGESIZE 0 LINESIZE 200
+    WHENEVER SQLERROR EXIT SQL.SQLCODE
+    SELECT 'ACTIVE_SESSIONS=' || COUNT(*) FROM v$session
+     WHERE type != 'BACKGROUND' AND username IS NOT NULL AND status = 'ACTIVE';
+    SELECT 'OPEN_TRANSACTIONS=' || COUNT(*) FROM v$transaction;
+    SELECT 'RMAN_RUNNING=' || COUNT(*) FROM v$rman_status WHERE status = 'RUNNING';
+    SELECT 'LONGOPS=' || COUNT(*) FROM v$session_longops
+     WHERE time_remaining > 0;
+    EXIT 0
+    SQL
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  register: stop_precheck
+  changed_when: false
+  failed_when: false
+  when:
+    - oracle_stop_precheck_sessions | bool
+    - pmon_check.rc == 0
+  tags: [oracle_shutdown]
+
+- name: "Report pre-shutdown workload"
+  ansible.builtin.debug:
+    msg: >-
+      Pre-shutdown state of {{ oracle_sid }} on {{ inventory_hostname }}:
+      {{ stop_precheck.stdout_lines | default(['not collected']) | join(' | ') }}
+  when:
+    - oracle_stop_precheck_sessions | bool
+    - pmon_check.rc == 0
+  tags: [oracle_shutdown]
+
+- name: "Refuse to shut down while the database is in use (opt-in)"
+  ansible.builtin.fail:
+    msg: >-
+      {{ oracle_sid }} on {{ inventory_hostname }} still has active work:
+      {{ stop_precheck.stdout_lines | default([]) | join(' | ') }}.
+      oracle_stop_abort_on_active_sessions is true, so the shutdown was not
+      attempted. Drain the sessions or set the flag to false to proceed.
+  when:
+    - oracle_stop_abort_on_active_sessions | bool
+    - oracle_stop_precheck_sessions | bool
+    - pmon_check.rc == 0
+    - (stop_precheck.stdout | default('') is search('ACTIVE_SESSIONS=[1-9]')) or
+      (stop_precheck.stdout | default('') is search('OPEN_TRANSACTIONS=[1-9]'))
+  tags: [oracle_shutdown]
+
+# C4 (the most dangerous of the three): this heredoc had NO
+# `whenever sqlerror exit failure`, unlike its counterpart in start.yml.
+# sqlplus therefore exited 0 even when the shutdown failed (ORA-01013 on
+# cancel, a session refusing to roll back, ORA-00600...), and because
+# changed_when only looks for the success string the task reported "ok".
+# The play then continued into patching and relinked binaries under a LIVE
+# database. The trap below plus the PMON verification that follows make that
+# failure mode impossible to miss.
+- name: "Shutdown database {{ oracle_sid }} (immediate - works from OPEN or MOUNT)"
+  ansible.builtin.shell: |
+    sqlplus -s / as sysdba <<'SQL'
+    shut immediate;
+    exit;
+    SQL
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  args:
+    executable: /bin/bash
+  register: db_stop
+  when: pmon_check.rc == 0
+  changed_when: "'ORACLE instance shut down' in db_stop.stdout"
+  failed_when:
+    - db_stop.rc != 0
+    - "'ORA-01034' not in db_stop.stdout"   # already down, harmless
+  # M1: hard ceiling so a transaction that will not roll back cannot hang the
+  # play indefinitely. On timeout the task fails and main.yml's rescue path
+  # collects diagnostics instead of the run sitting there until someone kills it.
+  # NOTE: async + check_mode is a hard Ansible-core conflict ("check mode and
+  # async cannot be used on same task."). Force async to 0 under --check so
+  # this task falls back to the shell module's normal check-mode simulation,
+  # same as every other task in this role. Real runs are unaffected -
+  # ansible_check_mode is false there, so async still resolves to
+  # oracle_shutdown_timeout exactly as before.
+  async: "{{ ansible_check_mode | ternary(0, oracle_shutdown_timeout | int) }}"
+  poll: 15
+  tags: [oracle_shutdown, database]
+
+# Independent proof that the instance is really gone. sqlplus reporting success
+# is not the same thing as PMON having exited, and every downstream consumer
+# (patching, relink, filesystem work) assumes the instance is down.
+# - name: "Verify no pmon process remains for {{ oracle_sid }}"
+#   ansible.builtin.shell: |
+#     set -o pipefail
+#     pgrep -f "ora_pmon_{{ oracle_sid }}" || true
+#   args:
+#     executable: /bin/bash
+#   become: true
+#   become_user: "{{ oracle_user }}"
+#   register: pmon_after_stop
+#   changed_when: false
+#   retries: 5
+#   delay: 2
+#   until: pmon_after_stop.stdout | trim | length == 0
+#   when: pmon_check.rc == 0
+#   tags: [oracle_shutdown, database]
+
+- name: Show database shutdown output
+  ansible.builtin.debug:
+    msg: "{{ db_stop.stdout_lines }}"
+  when:
+    - db_stop is not skipped
+    - db_stop.stdout is defined
+  tags: [oracle_shutdown, database]

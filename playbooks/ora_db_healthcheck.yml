@@ -1,0 +1,37 @@
+---
+# Oracle DB healthcheck and Data Guard standby sync validation.
+# Extra vars: target_platform, target_env, target_sid
+
+- name: Guard - require an explicit target_hosts value
+  hosts: localhost
+  gather_facts: false
+  connection: local
+
+  vars:
+    target_hosts: "{{ 'sap_' ~ target_platform ~ '_' ~ target_env ~ '_' ~ target_sid ~ '_db' }}"
+
+  tasks:
+    # Fail fast: an unset SID must not fan the run out across the environment.
+    - name: Refuse to run without an explicit target_hosts
+      ansible.builtin.assert:
+        that:
+          - target_platform is defined
+          - target_env is defined
+          - target_sid is defined
+          - target_hosts | length > 0
+        fail_msg: >
+          target_hosts was not provided or incorrect hostname.
+        quiet: true
+
+- name: Oracle DB health check and standby Data Guard sync validation
+  hosts: >-
+    {{ 'sap_' ~ target_platform ~ '_' ~ target_env ~ '_'
+       ~ target_sid ~ '_db' }}
+  gather_facts: true
+
+  roles:
+    # Standby/DR hosts only. 'when' belongs on the role entry, not the play.
+    - role: db_healthcheck
+      when: >-
+        (sap_db_role | default(database_role) | default('primary') | lower)
+        in ['standby', 'dr']

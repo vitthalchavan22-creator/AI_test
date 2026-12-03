@@ -1,0 +1,52 @@
+---
+# roles/db_healthcheck
+# become_user: oracle
+# Reports instance status on every host; additionally runs the
+# Data Guard apply/transport lag check when database_role == STANDBY.
+
+# Consumes oracle_sid / oracle_env. These used to arrive via the meta
+# dependency on the oracle_env_facts role, which has been consolidated into
+# oracle_db_start_stop_task. Pulling the tasks file in directly keeps this role
+# self-contained and, because env_facts.yml skips itself when oracle_env is
+# already set, avoids re-sourcing the oracle profile when db_healthcheck runs
+# in the same play as oracle_db_start_stop_task.
+- name: Resolve the Oracle environment (ORACLE_SID / ORACLE_HOME / oracle_env)
+  ansible.builtin.include_role:
+    name: oracle_db_start_stop_task
+    tasks_from: env_facts.yml
+
+- name: Render instance status SQL
+  ansible.builtin.template:
+    src: instance_status.sql.j2
+    dest: "/tmp/instance_status_{{ oracle_sid }}.sql"
+    mode: "0640"
+  become: true
+  become_user: oracle
+
+- name: Query instance status (v$database / v$instance)
+  ansible.builtin.shell: "sqlplus -s / as sysdba @/tmp/instance_status_{{ oracle_sid }}.sql"
+  become: true
+  become_user: oracle
+  environment: "{{ oracle_env }}"
+  register: instance_status
+  changed_when: false
+
+- name: Show instance status
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }} [{{ oracle_sid }}]: {{ instance_status.stdout | trim }}"
+
+- name: Remove temp SQL file
+  ansible.builtin.file:
+    path: "/tmp/instance_status_{{ oracle_sid }}.sql"
+    state: absent
+  become: true
+  become_user: oracle
+
+- name: Run standby Data Guard sync check
+  ansible.builtin.include_tasks: standby_sync.yml
+  # RULE: this repo supports two role-naming conventions (sap_db_role
+  # primary/dr from inventory, database_role primary/standby). Always read both
+  # with a default so a host that sets only one does not raise "undefined".
+  when: >-
+    (sap_db_role | default(database_role) | default('primary') | lower)
+    in ['standby', 'dr']

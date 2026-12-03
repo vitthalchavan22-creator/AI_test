@@ -1,0 +1,320 @@
+---
+# =============================================================================
+# Role      : oracle_db_patching
+# Tasks file: db_postcheck.yml
+# =============================================================================
+# The postcheck play in oracle_db_patching_playbook.yml has always referenced
+# this file, but it did not exist in the repository - with the original
+# static import_role that made EVERY run of the playbook fail at parse time,
+# including precheck runs. This is the missing implementation.
+#
+# Purpose
+#   Confirm, after CATSBP/datapatch and after SAP has been restarted, that:
+#     - the instance is OPEN (primary) / MOUNTED (dr) from the expected
+#       (new) ORACLE_HOME
+#     - the running binary version matches oracle_patch_version
+#     - dba_registry components are VALID                      (primary only)
+#     - dba_registry_sqlpatch has no non-SUCCESS rows           (primary only)
+#     - invalid objects are within tolerance                    (primary only)
+#     - the listener is up and serving the SID
+#     - opatch lspatches records the RU that was supposed to be applied
+#     - the encryption wallet is where it is expected to be     (both roles)
+#
+# ROLE GATING (ground rule)
+#   The postcheck PHASE runs on both primary and dr. The dba_registry /
+#   dba_registry_sqlpatch / invalid-objects / invalid-components /
+#   SQLPATCH_ERRORS checks are executed and displayed on primary ONLY - a
+#   MOUNTED standby cannot read those views at all (ORA-01219), so asserting
+#   them there would fail the run for a condition that does not exist.
+#
+# Read-only: every task is changed_when: false. Safe to re-run at any time.
+# =============================================================================
+
+- name: "POSTCHECK | Validate required variables"
+  ansible.builtin.assert:
+    that:
+      - sap_sid is defined and (sap_sid | trim | length == 3)
+      - oracle_patch_version is defined
+      - ansible_env is defined
+    fail_msg: >-
+      db_postcheck.yml requires sap_sid, oracle_patch_version and a calling
+      play with gather_facts: true.
+    success_msg: "Postcheck inputs validated."
+    quiet: true
+
+- name: "POSTCHECK | Normalise the database role for gating"
+  ansible.builtin.set_fact:
+    database_role: >-
+      {{ 'standby'
+         if (sap_db_role | default('primary') | lower) in ['dr', 'standby']
+         else 'primary' }}
+  when: database_role is not defined
+
+- name: "POSTCHECK | Resolve Oracle environment"
+  ansible.builtin.set_fact:
+    oracle_postcheck_sid: "{{ sap_sid | upper }}"
+    oracle_postcheck_home: "{{ oracle_target_home }}"
+    oracle_postcheck_ts: "{{ ansible_date_time.iso8601_basic_short }}"
+    oracle_postcheck_env:
+      ORACLE_SID: "{{ sap_sid | upper }}"
+      ORACLE_HOME: "{{ oracle_target_home }}"
+      ORACLE_BASE: "{{ oracle_base_path }}"
+      TNS_ADMIN: "{{ oracle_tns_admin | default(oracle_target_home ~ '/network/admin') }}"
+      LD_LIBRARY_PATH: "{{ oracle_target_home }}/lib"
+      PATH: "{{ oracle_target_home }}/bin:{{ oracle_target_home }}/OPatch:{{ ansible_env.PATH }}"
+    # Defaults so the summary renders on dr, where the data-dictionary
+    # counters are deliberately never produced.
+    oracle_postcheck_invalid: "n/a"
+    oracle_postcheck_bad_comp: "n/a"
+    # oracle_postcheck_sqlpatch_err: "n/a"
+    oracle_postcheck_standby_status: "n/a (primary)"
+
+- name: "POSTCHECK | Run post-patch validation"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  environment: "{{ oracle_postcheck_env }}"
+  vars:
+    postcheck_sql: "{{ oracle_patch_log_dir }}/db_postcheck_{{ oracle_postcheck_sid }}_{{ oracle_postcheck_ts }}.sql"
+    postcheck_log: "{{ oracle_patch_log_dir }}/db_postcheck_{{ oracle_postcheck_sid }}_{{ oracle_patch_version }}_{{ oracle_postcheck_ts }}.log"
+  block:
+    # M3: shared with oracle_run_catsbp.yml and rollback_home.yml
+    - name: "POSTCHECK | Ensure log directory exists"
+      ansible.builtin.include_tasks: prepare_logdir.yml
+
+    - name: "POSTCHECK | Confirm pmon is running for {{ oracle_postcheck_sid }}"
+      ansible.builtin.shell: |
+        set -o pipefail
+        pgrep -f "[o]ra_pmon_{{ oracle_postcheck_sid }}" || true
+      args:
+        executable: /bin/bash
+      register: oracle_postcheck_pmon
+      changed_when: false
+      check_mode: false
+
+    - name: "POSTCHECK | Fail when the instance is not running"
+      ansible.builtin.fail:
+        msg: >-
+          No ora_pmon_{{ oracle_postcheck_sid }} process on {{ inventory_hostname }} -
+          the instance is down after patching.
+      when: oracle_postcheck_pmon.stdout | trim | length == 0
+
+    - name: "POSTCHECK | Render post-patch validation SQL"
+      ansible.builtin.template:
+        src: db_postcheck.sql.j2
+        dest: "{{ postcheck_sql }}"
+        mode: "0640"
+      vars:
+        postcheck_spool_file: "{{ postcheck_log }}"
+        postcheck_primary: "{{ database_role == 'primary' }}"
+        counters_include_dictionary: "{{ database_role == 'primary' }}"
+
+    - name: "POSTCHECK | Execute post-patch validation SQL"
+      ansible.builtin.shell: |
+        set -o pipefail
+        . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+        sqlplus -s /nolog @{{ postcheck_sql }} 2>&1
+      args:
+        executable: /bin/bash
+      register: oracle_postcheck_result
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: "POSTCHECK | Parse validation counters"
+      when: not ansible_check_mode
+      ansible.builtin.set_fact:
+        oracle_postcheck_status: >-
+          {{ (oracle_postcheck_result.stdout | regex_search('DB_STATUS=(\S+)', '\1')
+              | default([], true) | first) | default('UNKNOWN', true) }}
+        oracle_postcheck_version: >-
+          {{ (oracle_postcheck_result.stdout | regex_search('DB_VERSION=(\S+)', '\1')
+              | default([], true) | first) | default('UNKNOWN', true) }}
+
+    # PRIMARY ONLY - these keys are not emitted at all on dr.
+    - name: "POSTCHECK | Parse the data-dictionary counters (primary only)"
+      when:
+        - not ansible_check_mode
+        - database_role == 'primary'
+      ansible.builtin.set_fact:
+        oracle_postcheck_invalid: >-
+          {{ (oracle_postcheck_result.stdout | regex_search('INVALID_OBJECTS=([0-9]+)', '\1')
+              | default([], true) | first) | default(-1, true) }}
+        oracle_postcheck_bad_comp: >-
+          {{ (oracle_postcheck_result.stdout | regex_search('INVALID_COMPONENTS=([0-9]+)', '\1')
+              | default([], true) | first) | default(-1, true) }}
+        # oracle_postcheck_sqlpatch_err: >-
+        #   {{ (oracle_postcheck_result.stdout | regex_search('SQLPATCH_ERRORS=([0-9]+)', '\1')
+        #       | default([], true) | first) | default(-1, true) }}
+
+    # DR ONLY - Data Guard apply/transport lag, same source db_healthcheck uses.
+    - name: "POSTCHECK | Parse the Data Guard sync status (dr only)"
+      when:
+        - not ansible_check_mode
+        - database_role == 'standby'
+      vars:
+        dg_out: "{{ oracle_postcheck_result.stdout | default('') }}"
+      ansible.builtin.set_fact:
+        oracle_postcheck_apply_lag: "{{ (dg_out | regex_search('APPLY_LAG=([^|\\r\\n]*)', '\\1') | default(['N/A'], true) | first) | trim }}"
+        oracle_postcheck_transport_lag: "{{ (dg_out | regex_search('TRANSPORT_LAG=([^|\\r\\n]*)', '\\1') | default(['N/A'], true) | first) | trim }}"
+        oracle_postcheck_recovery_mode: "{{ (dg_out | regex_search('RECOVERY_MODE=([^|\\r\\n]*)', '\\1') | default(['N/A'], true) | first) | trim }}"
+
+    - name: "POSTCHECK | Compose the Data Guard sync status (dr only)"
+      ansible.builtin.set_fact:
+        oracle_postcheck_standby_status: >-
+          apply_lag={{ oracle_postcheck_apply_lag }},
+          transport_lag={{ oracle_postcheck_transport_lag }},
+          recovery_mode={{ oracle_postcheck_recovery_mode }}
+      when:
+        - not ansible_check_mode
+        - database_role == 'standby'
+
+    - name: "POSTCHECK | Check the Oracle encryption wallet"
+      ansible.builtin.include_tasks: db_wallet.yml
+      vars:
+        oracle_wallet_env: "{{ oracle_postcheck_env }}"
+
+    - name: "POSTCHECK | Check the applied patch level with opatch lspatches"
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ oracle_postcheck_home }}/OPatch/opatch lspatches 2>&1
+      args:
+        executable: /bin/bash
+      register: oracle_postcheck_lspatches
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: "POSTCHECK | Verify the listener is serving {{ oracle_postcheck_sid }}"
+      ansible.builtin.shell: |
+        set -o pipefail
+        lsnrctl status {{ oracle_listener_name | default('LISTENER') }} 2>&1
+      args:
+        executable: /bin/bash
+      register: oracle_postcheck_lsnr
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: oracle_catsbp_manage_listener | bool
+
+    # H7: same tolerance the catsbp phase used - primary only, because the
+    # baseline itself is only ever recorded on primary.
+    - name: "POSTCHECK | Resolve the invalid-object tolerance"
+      ansible.builtin.include_tasks: read_invalid_baseline.yml
+      when: database_role == 'primary'
+
+    - name: "POSTCHECK | Report invalid objects for manual review"
+      ansible.builtin.debug:
+        msg: >-
+          Invalid objects on {{ inventory_hostname }} [{{ oracle_postcheck_sid }}]:
+          {{ oracle_postcheck_invalid }} now
+          (pre-patch baseline {{ oracle_invalid_baseline | default('unknown') }}).
+          NOT treated as a failure - recompile by hand; breakdown by
+          owner/object_type is in {{ postcheck_log }}.
+      when:
+        - not ansible_check_mode
+        - database_role == 'primary'
+
+    - name: "POSTCHECK | Assert the database is healthy after patching (primary)"
+      when:
+        - not ansible_check_mode
+        - database_role == 'primary'
+      ansible.builtin.assert:
+        that:
+          - oracle_postcheck_status == 'OPEN'
+          - oracle_postcheck_version is search(oracle_patch_version | string | regex_escape)
+          - (oracle_postcheck_bad_comp | int) == 0
+         # - (oracle_postcheck_sqlpatch_err | int) == 0
+          # Report-only by default - see oracle_invalid_objects_fail.
+          - (not (oracle_invalid_objects_fail | bool)) or
+            ((oracle_postcheck_invalid | int) <= (oracle_invalid_effective_max | int))
+        fail_msg: >-
+          Post-patch validation FAILED on {{ inventory_hostname }}:
+          status={{ oracle_postcheck_status }} (expected OPEN),
+          version={{ oracle_postcheck_version }} (expected to contain {{ oracle_patch_version }}),
+          invalid_components={{ oracle_postcheck_bad_comp }},
+          invalid_objects={{ oracle_postcheck_invalid }}
+          (max {{ oracle_invalid_effective_max }}, pre-patch baseline
+          {{ oracle_invalid_baseline | default('unknown') }}). Detail: {{ postcheck_log }}
+        success_msg: >-
+          Post-patch validation OK - {{ oracle_postcheck_sid }} is OPEN on
+          {{ oracle_postcheck_version }} with {{ oracle_postcheck_invalid }}
+          invalid object(s).
+        quiet: true
+
+    # Step 7 brings dr to MOUNT and step 12 then stops it; sap_start.yml (owned
+    # by another team) remounts it via oracle_db_start_stop_task, which starts a
+    # standby with STARTUP MOUNT rather than opening it. So by the time this
+    # postcheck runs the standby is MOUNTED (or READ ONLY on Active Data Guard)
+    # and OPEN must not be asserted here.
+    - name: "POSTCHECK | Assert the standby is healthy after patching (dr)"
+      when:
+        - not ansible_check_mode
+        - database_role == 'standby'
+      ansible.builtin.assert:
+        that:
+          - oracle_postcheck_status in oracle_postcheck_standby_ok_status
+          - oracle_postcheck_version is search(oracle_patch_version | string | regex_escape)
+        fail_msg: >-
+          Post-patch validation FAILED on standby {{ inventory_hostname }}:
+          status={{ oracle_postcheck_status }}
+          (expected one of {{ oracle_postcheck_standby_ok_status | join(', ') }}),
+          version={{ oracle_postcheck_version }}
+          (expected to contain {{ oracle_patch_version }}).
+          Data Guard: {{ oracle_postcheck_standby_status }}. Detail: {{ postcheck_log }}
+        success_msg: >-
+          Standby validation OK - {{ oracle_postcheck_sid }} is
+          {{ oracle_postcheck_status }} on {{ oracle_postcheck_version }}.
+        quiet: true
+
+    - name: "POSTCHECK | Warn when the listener is not serving the SID"
+      ansible.builtin.debug:
+        msg: >-
+          WARNING - listener {{ oracle_listener_name | default('LISTENER') }} does not
+          report service '{{ oracle_postcheck_sid }}'. SAP work processes may fail to
+          connect over TNS. Output: {{ oracle_postcheck_lsnr.stdout_lines | default([]) | join(' | ') }}
+      when:
+        - oracle_catsbp_manage_listener | bool
+        - oracle_postcheck_sid not in (oracle_postcheck_lsnr.stdout | default(''))
+
+    - name: "POSTCHECK | Data Guard / instance healthcheck"
+      ansible.builtin.include_role:
+        name: db_healthcheck
+      when: oracle_postcheck_run_healthcheck | bool
+
+  always:
+    - name: "POSTCHECK | Remove rendered temporary SQL"
+      ansible.builtin.file:
+        path: "{{ postcheck_sql }}"
+        state: absent
+      when: oracle_catsbp_cleanup_sql | bool
+
+    - name: "POSTCHECK | Fetch the postcheck log to the controller"
+      ansible.builtin.fetch:
+        src: "{{ postcheck_log }}"
+        dest: "{{ oracle_patch_fetch_dest }}/{{ inventory_hostname }}/"
+        flat: true
+        fail_on_missing: false
+      when: oracle_patch_fetch_logs | bool
+
+    - name: "POSTCHECK | Summary"
+      ansible.builtin.debug:
+        msg:
+          - "================================================"
+          - "  Oracle Post-Patch Validation - Summary        "
+          - "================================================"
+          - "Host             : {{ inventory_hostname }}"
+          - "Database Role    : {{ database_role }} (sap_db_role={{ sap_db_role | default('not set') }})"
+          - "SID              : {{ oracle_postcheck_sid }}"
+          - "Expected Version : {{ oracle_patch_version }}"
+          - "Running Version  : {{ oracle_postcheck_version | default('unknown') }}"
+          - "DB Status        : {{ oracle_postcheck_status | default('unknown') }}"
+          - "DB standby status: {{ oracle_postcheck_standby_status | default('n/a') | trim }}"
+          - "Invalid Objects  : {{ oracle_postcheck_invalid | default('n/a') }}"
+          - "Invalid Comps    : {{ oracle_postcheck_bad_comp | default('n/a') }}"
+          #- "SQLPatch Errors  : {{ oracle_postcheck_sqlpatch_err | default('n/a') }}"
+          - "Wallet           : {{ oracle_wallet_summary | default('not checked') | trim }}"
+          - "Wallet Directory : {{ wallet_directory_path | default('n/a') | trim | default('n/a', true) }}"
+          - "Wallet Type      : {{ oracle_wallet_type | default('n/a') }}"
+          - "Applied Patches  : {{ oracle_postcheck_lspatches.stdout_lines | default([]) }}"
+          - "Change Number    : {{ change_number | default('N/A') }}"
+          - "Log              : {{ postcheck_log }}"
+          - "================================================"

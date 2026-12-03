@@ -1,0 +1,93 @@
+# Task: Retrieve central SAP kernel version
+#- name: Get central kernel version
+#  shell: |
+#    source ~/.profile   # Load SAP environment variables
+#
+#    # Conditional execution:
+#    # If not Web Dispatcher -> use disp+work
+#    # Else -> use sapwebdisp
+#    {{
+#      sapmnt_kernel_dir + '/disp+work -version'
+#      if not is_webdisp
+#      else sapmnt_kernel_dir + '/sapwebdisp -v'
+#    }}
+#  register: central_kernel              # Store output
+#  changed_when: false                   # Read-only operation
+#  become: true                          # Elevate privileges
+#  become_user: "{{ sap_adm_user }}"     # Execute as SAP admin user
+
+- name: Get ABAP central kernel version
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/disp+work -version'
+    }}
+  register: central_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "abap"
+
+- name: Get java central kernel version
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/jstart -version'
+    }}
+  register: central_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "java"
+
+- name: Get WD central kernel version
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/sapwebdisp -v'
+    }}
+  register: central_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "wd"
+
+# Task: Save kernel version as Ansible fact
+- name: Set kernel version
+  set_fact:
+    central_kernel_version: "{{ central_kernel.stdout | default('UNKNOWN') }}"
+
+# Task: Display kernel version output
+- name: Show captured kernel version output
+  debug:
+    var: central_kernel_version
+
+
+# Task: Retrieve message server kernel version (only for ASCS role)
+- name: Get message kernel version
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/msg_server -version'
+    }}
+  register: message_central_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_host_role is defined
+    - sap_host_role == "ascs"
+
+# Task: Save message server kernel version (ASCS only)
+- name: Set kernel version
+  set_fact:
+    message_central_kernel_version: "{{ message_central_kernel.stdout }}"
+  when:
+    - sap_host_role is defined
+    - sap_host_role == "ascs"

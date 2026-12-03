@@ -1,0 +1,35 @@
+---
+# =============================================================================
+# roles/oracle_db_patching/meta/main.yml
+# =============================================================================
+# Declares the role contract. Environment resolution (ORACLE_HOME /
+# ORACLE_SID / oracle_env) is handled per task file - see the NOTE below.
+# =============================================================================
+
+galaxy_info:
+  role_name: oracle_db_patching
+  author: SAP Basis / Oracle DBA team
+  description: >-
+    Oracle database patching for SAP landscapes - precheck, Gold Image
+    installation, CATSBP/datapatch post-install and post-patch validation.
+  license: proprietary
+  min_ansible_version: "2.14"
+  platforms:
+    - name: EL
+      versions:
+        - "8"
+        - "9"
+  galaxy_tags:
+    - oracle
+    - sap
+    - patching
+    - database
+
+dependencies: []
+# NOTE: environment discovery is deliberately NOT a hard dependency here - the
+# shared discovery (oracle_db_start_stop_task/tasks/env_facts.yml) sources
+# /home/oracle/.profile, which during the catsbp phase still points at the OLD
+# ORACLE_HOME. oracle_run_catsbp.yml and db_postcheck.yml therefore build their
+# own environment from oracle_target_home. db_precheck.yml gets the shared
+# discovery transitively, because the db_healthcheck role it includes pulls in
+# env_facts.yml itself.

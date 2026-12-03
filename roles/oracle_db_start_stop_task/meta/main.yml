@@ -1,0 +1,33 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/meta/main.yml
+# =============================================================================
+# The merged role has NO role dependencies.
+#
+# db_listener_ctl previously declared `dependencies: [oracle_env_facts]`, which
+# is why the environment discovery ran again for every role that pulled it in.
+# That logic now lives inside this role (tasks/env_facts.yml) and is executed
+# exactly once per host per play.
+# =============================================================================
+
+galaxy_info:
+  role_name: oracle_db_start_stop_task
+  author: SAP Basis / Oracle DBA team
+  description: >-
+    Single orchestration point for Oracle database start/stop operations:
+    environment discovery, listener discovery, role-aware (primary/standby)
+    startup and shutdown, and optional OEM agent blackout bracketing.
+  license: proprietary
+  min_ansible_version: "2.14"
+  platforms:
+    - name: EL
+      versions:
+        - "8"
+        - "9"
+  galaxy_tags:
+    - oracle
+    - sap
+    - database
+    - lifecycle
+
+dependencies: []

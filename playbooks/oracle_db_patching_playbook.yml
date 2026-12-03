@@ -1,0 +1,686 @@
+---
+# =============================================================================
+# Oracle Database Patching Playbook for SAP
+# =============================================================================
+# Three discrete, independently runnable phases, selected with 'patching_step':
+#
+#   precheck            : Validate prerequisites / current state   (online)
+#   install_gold_image  : Install Oracle Gold Image + RU           (online)
+#   run_catsbp          : SBP post-install (catsbp + datapatch)    (OFFLINE)
+#
+# Required variables
+#   target_platform       : platform identifier used in the host pattern
+#   target_env            : dev | qa | prod
+#   target_sid            : SAP SID, exactly 3 alphanumeric characters
+#   oracle_patch_version  : target Oracle version, e.g. 19.21.0.0
+#   patching_step         : one of the three steps above
+#
+# Conditionally required
+#   oracle_ru_patch_id    : required when patching_step == install_gold_image
+#   change_number         : required when patching_step == run_catsbp
+#
+# Database role handling
+#   PHASE 0 maps sap_db_role (primary | dr) onto database_role
+#   (primary | standby); everything downstream gates on database_role:
+#     primary-only : when: database_role == 'primary'
+#     dr-only      : when: database_role == 'standby'
+#   precheck and install_gold_image run against BOTH roles; only the
+#   data-dictionary checks inside them are primary-only.
+#
+# run_catsbp stage order (OFFLINE):
+#   3.1 stop the SAP application stack
+#   3.2 create the pre-patch GUARANTEE FLASHBACK DATABASE restore point
+#   3.3 catsbp + datapatch
+#   3.4 start the SAP application stack
+#
+# Example
+#   ansible-playbook playbooks/oracle_db_patching_playbook.yml \
+#     -e target_platform=linux -e target_env=prod -e target_sid=PRD \
+#     -e oracle_patch_version=19.21.0.0 -e patching_step=precheck
+#
+#   ansible-playbook playbooks/oracle_db_patching_playbook.yml \
+#     -e target_platform=linux -e target_env=prod -e target_sid=PRD \
+#     -e oracle_patch_version=19.21.0.0 -e patching_step=run_catsbp \
+#     -e change_number=CHG0012345
+#
+# Run from the repository root so ansible.cfg (roles_path) is picked up.
+# =============================================================================
+
+# =============================================================================
+# PHASE 0 - INPUT VALIDATION (always runs, controller only)
+# =============================================================================
+- name: Oracle Patching - Validate Inputs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  run_once: true
+  tags:
+    - always
+
+  tasks:
+    - name: Validate required base variables
+      ansible.builtin.assert:
+        that:
+          - target_platform is defined
+          - target_platform | trim | length > 0
+          - target_env is defined
+          - target_sid is defined
+          - oracle_patch_version is defined
+          - patching_step is defined
+          - patching_step in ['precheck', 'install_gold_image', 'run_catsbp']
+        fail_msg: >-
+          Missing or invalid base variables. patching_step must be one of:
+          precheck, install_gold_image, run_catsbp
+          (got '{{ patching_step | default('<undefined>') }}').
+        success_msg: "All required base variables validated successfully."
+        quiet: true
+
+    - name: Validate target_env value
+      ansible.builtin.assert:
+        that:
+          - target_env in ['dev', 'qa', 'prod']
+        fail_msg: "target_env must be one of: dev, qa, prod (got '{{ target_env }}')."
+        success_msg: "target_env is valid."
+        quiet: true
+
+    - name: Validate SID format
+      ansible.builtin.assert:
+        that:
+          - target_sid | string | length == 3
+          - target_sid | string is match('^[A-Za-z][A-Za-z0-9]{2}$')
+        fail_msg: >-
+          target_sid must be a valid 3-character SAP SID starting with a letter
+          (got '{{ target_sid }}').
+        success_msg: "SAP SID format is valid."
+        quiet: true
+
+    # Cast to string first: an unquoted 19.21 is parsed as a float and
+    # `is match` on a float raises "expected string or bytes-like object".
+    - name: Validate oracle_patch_version format
+      ansible.builtin.assert:
+        that:
+          - oracle_patch_version | string is match('^[0-9]+(\.[0-9]+){1,4}$')
+        fail_msg: >-
+          oracle_patch_version must be a dotted numeric version (e.g. 19.21.0.0),
+          got '{{ oracle_patch_version }}'.
+        success_msg: "oracle_patch_version format is valid."
+        quiet: true
+
+    - name: Validate oracle_ru_patch_id for install_gold_image execution
+      ansible.builtin.assert:
+        that:
+          - oracle_ru_patch_id is defined
+          - oracle_ru_patch_id | string is match('^[0-9]{5,10}$')
+        fail_msg: >-
+          A valid numeric oracle_ru_patch_id (Oracle RU/GIRU patch ID) is
+          mandatory when patching_step is 'install_gold_image'.
+        success_msg: "oracle_ru_patch_id validated for Gold Image installation."
+        quiet: true
+      when: patching_step == 'install_gold_image'
+
+    - name: Validate change_number for catsbp execution
+      ansible.builtin.assert:
+        that:
+          - change_number is defined
+          - change_number | string | trim | length > 0
+        fail_msg: >-
+          A valid change_number is mandatory when patching_step is 'run_catsbp'
+          (offline / downtime phase).
+        success_msg: "Change number validated for CATSBP execution."
+        quiet: true
+      when: patching_step == 'run_catsbp'
+
+    # Oracle object names reject '.', so the dotted version is normalised into
+    # the restore point name. Assert the result is a legal identifier before
+    # the downtime window opens.
+    - name: Validate the pre-patch restore point name
+      ansible.builtin.assert:
+        that:
+          - oracle_rp_name_check | string is match('^[A-Za-z][A-Za-z0-9_$#]{0,127}$')
+        fail_msg: >-
+          Computed restore point name '{{ oracle_rp_name_check }}' is not a
+          valid Oracle identifier (letter first, then letters/digits/_/$/#, max
+          128 chars). Override it with -e oracle_restore_point_name=<name>.
+        success_msg: "Restore point name '{{ oracle_rp_name_check }}' is valid."
+        quiet: true
+      vars:
+        # Distinct name: "x: {{ x | default(...) }}" is a recursive template.
+        oracle_rp_name_check: >-
+          {{ oracle_restore_point_name
+             | default('before_patch_' ~ (oracle_patch_version | string | regex_replace('[^A-Za-z0-9_$#]', '_')), true) }}
+      when:
+        - patching_step == 'run_catsbp'
+        - oracle_create_restore_point | default(true) | bool
+
+    # An unmatched host pattern only warns and exits 0, so a run that touches
+    # zero hosts must be caught here.
+    - name: Assert the target host group exists and is populated
+      ansible.builtin.assert:
+        that:
+          - oracle_db_host_group in groups
+          - groups[oracle_db_host_group] | default([]) | length > 0
+        fail_msg: >-
+          Inventory group '{{ oracle_db_host_group }}' does not exist or is
+          empty. Check target_platform / target_env / target_sid against your
+          inventory.
+        success_msg: >-
+          Target group '{{ oracle_db_host_group }}' resolves to
+          {{ groups[oracle_db_host_group] | default([]) | length }} host(s).
+        quiet: true
+      vars:
+        oracle_db_host_group: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+
+    # Map the inventory variable sap_db_role (primary|dr) onto database_role
+    # (primary|standby) so every downstream task gates on one variable.
+    # delegate_to + delegate_facts writes the fact onto each target host; this
+    # play is hosts: localhost, so a plain set_fact would land on the
+    # controller. set_fact is evaluated locally - no connection is opened.
+    - name: Map sap_db_role onto database_role for every target DB host
+      ansible.builtin.set_fact:
+        database_role: >-
+          {{ 'standby'
+             if (hostvars[item].sap_db_role
+                 | default(hostvars[item].database_role)
+                 | default('primary') | lower) in ['dr', 'standby']
+             else 'primary' }}
+      loop: "{{ groups[oracle_db_host_group] | default([]) }}"
+      loop_control:
+        label: "{{ item }}"
+      delegate_to: "{{ item }}"
+      delegate_facts: true
+      vars:
+        oracle_db_host_group: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+
+    - name: Display the resolved database roles
+      ansible.builtin.debug:
+        msg: >-
+          {{ item }}: sap_db_role={{ hostvars[item].sap_db_role | default('not set') }}
+          -> database_role={{ hostvars[item].database_role | default('primary') }}
+      loop: "{{ groups['sap_' ~ target_platform ~ '_' ~ target_env ~ '_' ~ (target_sid | lower) ~ '_db'] | default([]) }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Display execution summary
+      ansible.builtin.debug:
+        msg:
+          - "================================================"
+          - "  Oracle Database Patching - Execution Summary  "
+          - "================================================"
+          - "Target Platform  : {{ target_platform }}"
+          - "Target Env       : {{ target_env }}"
+          - "Target SID       : {{ target_sid | upper }}"
+          - "Target Hosts     : {{ groups['sap_' ~ target_platform ~ '_' ~ target_env ~ '_' ~ (target_sid | lower) ~ '_db'] | default([]) | join(', ') }}"
+          - "Primary Hosts    : {{ groups['sap_' ~ target_platform ~ '_' ~ target_env ~ '_' ~ (target_sid | lower) ~ '_db'] | default([]) | map('extract', hostvars, 'database_role') | list | zip(groups['sap_' ~ target_platform ~ '_' ~ target_env ~ '_' ~ (target_sid | lower) ~ '_db'] | default([])) | selectattr('0', 'equalto', 'primary') | map(attribute='1') | list | join(', ') | default('none', true) }}"
+          - "DR Hosts         : {{ groups['sap_' ~ target_platform ~ '_' ~ target_env ~ '_' ~ (target_sid | lower) ~ '_db'] | default([]) | map('extract', hostvars, 'database_role') | list | zip(groups['sap_' ~ target_platform ~ '_' ~ target_env ~ '_' ~ (target_sid | lower) ~ '_db'] | default([])) | selectattr('0', 'equalto', 'standby') | map(attribute='1') | list | join(', ') | default('none', true) }}"
+          - "Oracle Version   : {{ oracle_patch_version }}"
+          - "Patching Step    : {{ patching_step }}"
+          - "Change Number    : {{ change_number | default('N/A') }}"
+          - "RU Patch ID      : {{ oracle_ru_patch_id | default('N/A') }}"
+          - "Restore Point    : {{ (oracle_restore_point_name | default('before_patch_' ~ (oracle_patch_version | string | regex_replace('[^A-Za-z0-9_$#]', '_')), true)) if (patching_step == 'run_catsbp' and (oracle_create_restore_point | default(true) | bool)) else 'not created for this step' }}"
+          - "Downtime Phase   : {{ 'YES - SAP will be stopped' if patching_step == 'run_catsbp' else 'no' }}"
+          - "================================================"
+
+
+# =============================================================================
+# PHASE 1 - PRECHECK (online)
+# =============================================================================
+- name: Oracle Database - Staging Prechecks
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: true
+  gather_subset:
+    - min
+  any_errors_fatal: true
+
+  vars_files:
+    - ../vars/oracle_patching_common.yml
+
+  vars:
+    sap_sid: "{{ target_sid | upper }}"
+    fix_control_file: "{{ patching_stage_dir }}/{{ oracle_patch_version }}_FIX_CONTROL/{{ oracle_patch_version }}_FIX_CONTROL.sql"
+
+  tags:
+    - precheck
+
+  tasks:
+    - name: Staging validation
+      when: patching_step == 'precheck'
+      block:
+        - name: Check staging directory
+          ansible.builtin.stat:
+            path: "{{ patching_stage_dir }}"
+          register: stage_dir
+          changed_when: false
+
+        - name: Assert staging directory is present
+          ansible.builtin.assert:
+            that:
+              - stage_dir.stat.exists
+              - stage_dir.stat.isdir
+            fail_msg: >-
+              Missing (or not a directory) staging path {{ patching_stage_dir }}
+              on {{ inventory_hostname }}. Stage the patch media before running
+              the precheck.
+            success_msg: "Staging directory {{ patching_stage_dir }} present."
+            quiet: true
+
+        - name: Check FIX_CONTROL SQL file
+          ansible.builtin.stat:
+            path: "{{ fix_control_file }}"
+          register: fix_control_file_status
+          changed_when: false
+
+        - name: Assert FIX_CONTROL SQL file is present and readable
+          ansible.builtin.assert:
+            that:
+              - fix_control_file_status.stat.exists
+              - fix_control_file_status.stat.isreg
+              - fix_control_file_status.stat.readable
+            fail_msg: >-
+              Missing, not a regular file, or unreadable FIX_CONTROL SQL file
+              {{ fix_control_file }} on {{ inventory_hostname }}. Ensure the
+              patch media is staged correctly before running the precheck.
+            success_msg: "FIX_CONTROL SQL file {{ fix_control_file }} present and readable."
+            quiet: true
+
+- name: SAP Status Check - Precheck Phase
+  ansible.builtin.import_playbook: sap_status.yml
+  when: patching_step == 'precheck'
+  tags:
+    - precheck
+    - sap_precheck
+
+- name: Oracle Database - Execute DB Precheck
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: true
+  gather_subset:
+    - min
+    - env
+  any_errors_fatal: true
+  force_handlers: true
+  vars_files:
+    - ../vars/oracle_patching_common.yml
+  vars:
+    sap_sid: "{{ target_sid | upper }}"
+  tags:
+    - precheck
+
+  tasks:
+    # include_role, not import_role: import is static and resolved at parse
+    # time for every run, so one missing tasks file breaks all three phases.
+    - name: Oracle Precheck DB
+      ansible.builtin.include_role:
+        name: oracle_db_patching
+        tasks_from: db_precheck.yml
+        apply:
+          tags:
+            - precheck
+      when: patching_step == 'precheck'
+
+
+# =============================================================================
+# PHASE 2 - INSTALL GOLD IMAGE (online, no SAP downtime)
+# =============================================================================
+- name: Oracle Database - Install Gold Image {{ oracle_patch_version }}
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: true
+  gather_subset:
+    - min
+    - env
+  any_errors_fatal: true
+  force_handlers: true
+  # gather_facts must stay true: the completion marker stamps ansible_date_time.
+  vars_files:
+    - ../vars/oracle_patching_common.yml
+  vars:
+    sap_sid: "{{ target_sid | upper }}"
+  tags:
+    - install_gold_image
+
+  tasks:
+    - name: Oracle Install Gold Image and Apply to Server
+      ansible.builtin.include_role:
+        name: oracle_db_patching
+        tasks_from: install_gold_image.yml
+        apply:
+          tags:
+            - install_gold_image
+      when: patching_step == 'install_gold_image'
+
+
+# =============================================================================
+# PHASE 3 - RUN CATSBP / DATAPATCH (OFFLINE - SAP downtime)
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# STEP 3.1 - Pre-patch guaranteed restore point
+# -----------------------------------------------------------------------------
+# Rollback anchor taken while the database is still OPEN on the OLD home, after
+# SAP is down (so no application writes land after the SCN) and before catsbp
+# or datapatch modify the dictionary.
+#
+# Flash back with:
+#   SHUTDOWN IMMEDIATE; STARTUP MOUNT;
+#   FLASHBACK DATABASE TO RESTORE POINT <name>;
+#   ALTER DATABASE OPEN RESETLOGS;
+#
+# Drop it once the patch is accepted - a guaranteed restore point pins every
+# flashback log in the FRA and will fill it if left in place.
+- name: Oracle Database - Pre-patch Guaranteed Restore Point
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: true
+  gather_subset:
+    - min
+    - env
+  any_errors_fatal: true
+  vars_files:
+    - ../vars/oracle_patching_common.yml
+  vars:
+    sap_sid: "{{ target_sid | upper }}"
+    # '.' is illegal in an Oracle identifier, so 19.21.0.0 -> 19_21_0_0.
+    oracle_restore_point_name: >-
+      {{ 'before_patch_' ~ (oracle_patch_version | string | regex_replace('[^A-Za-z0-9_$#]', '_')) }}
+    # Roles that carry the flashback anchor. The primary owns the rollback
+    # point; add 'standby' when the DG standby must be flashed back with it.
+    oracle_restore_point_roles:
+      - primary
+    oracle_rp_env:
+      ORACLE_SID: "{{ sap_sid | upper }}"
+      ORACLE_HOME: "{{ oracle_rp_home | default('') }}"
+      PATH: "{{ oracle_rp_home | default('') }}/bin:{{ ansible_env.PATH }}"
+      LD_LIBRARY_PATH: "{{ oracle_rp_home | default('') }}/lib"
+      NLS_LANG: "{{ oracle_nls_lang | default('AMERICAN_AMERICA.UTF8') }}"
+  tags:
+    - run_catsbp
+    - restore_point
+
+  tasks:
+    - name: Create the pre-patch guaranteed restore point
+      when:
+        - patching_step == 'run_catsbp'
+        - oracle_create_restore_point | default(true) | bool
+        - (database_role | default('primary')) in oracle_restore_point_roles
+      block:
+        # The instance is still running from the OLD home at this point, so the
+        # home comes from /etc/oratab, not from oracle_target_home.
+        - name: "RESTORE POINT | Resolve the running ORACLE_HOME from /etc/oratab"
+          ansible.builtin.shell: |
+            set -o pipefail
+            oh=$(awk -F: -v sid="{{ sap_sid | upper }}" '$1 == sid {print $2; exit}' /etc/oratab)
+            if [ -n "$oh" ]; then readlink -f "$oh"; fi
+          args:
+            executable: /bin/bash
+          register: oracle_rp_home_raw
+          changed_when: false
+          failed_when: false
+
+        - name: "RESTORE POINT | Record the resolved ORACLE_HOME"
+          ansible.builtin.set_fact:
+            oracle_rp_home: "{{ oracle_rp_home_raw.stdout | trim }}"
+
+        - name: "RESTORE POINT | Assert the running ORACLE_HOME resolved"
+          ansible.builtin.assert:
+            that:
+              - oracle_rp_home | length > 0
+            fail_msg: >-
+              No ORACLE_HOME for {{ sap_sid }} in /etc/oratab on
+              {{ inventory_hostname }}, or the path does not exist. The
+              pre-patch restore point cannot be created without the home the
+              instance is currently running from.
+            success_msg: "Running ORACLE_HOME resolved: {{ oracle_rp_home }}."
+            quiet: true
+
+        # A GUARANTEE restore point needs an OPEN/MOUNTED instance in
+        # ARCHIVELOG mode with a fast recovery area configured.
+        - name: "RESTORE POINT | Read instance state and flashback prerequisites"
+          ansible.builtin.shell: |
+            set -o pipefail
+            . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+            sqlplus -s / as sysdba <<'EOSQL' 2>&1
+            WHENEVER SQLERROR EXIT 1
+            def;
+            SET HEADING OFF FEEDBACK OFF PAGESIZE 0 LINESIZE 300 TRIMSPOOL ON VERIFY OFF ECHO OFF
+            SELECT 'DB_STATUS=' || status FROM v$instance;
+            SELECT 'LOG_MODE=' || log_mode FROM v$database;
+            SELECT 'FRA_DEST=' || NVL(value, 'NONE') FROM v$parameter WHERE name = 'db_recovery_file_dest';
+            SELECT 'RP_COUNT=' || COUNT(*) FROM v$restore_point WHERE UPPER(name) = UPPER('{{ oracle_restore_point_name }}');
+            EXIT 0
+            EOSQL
+          args:
+            executable: /bin/bash
+          environment: "{{ oracle_rp_env }}"
+          register: oracle_rp_state
+          changed_when: false
+          # WHENEVER SQLERROR EXIT 1 (not SQL.SQLCODE): exit status is 8-bit, so
+          # any ORA- code that is a multiple of 256 would otherwise exit 0.
+          failed_when: >-
+            oracle_rp_state.rc != 0
+            or (oracle_rp_state.stdout is search('ORA-[0-9]{5}'))
+
+        - name: "RESTORE POINT | Parse the prerequisite counters"
+          ansible.builtin.set_fact:
+            oracle_rp_db_status: "{{ (oracle_rp_state.stdout | regex_search('DB_STATUS=(\\S+)', '\\1') | default([], true) | first) | default('UNKNOWN', true) }}"
+            oracle_rp_log_mode: "{{ (oracle_rp_state.stdout | regex_search('LOG_MODE=(\\S+)', '\\1') | default([], true) | first) | default('UNKNOWN', true) }}"
+            oracle_rp_fra_dest: "{{ ((oracle_rp_state.stdout | regex_search('FRA_DEST=([^\\r\\n]*)', '\\1') | default([''], true) | first) | default('', true)) | trim }}"
+            oracle_rp_existing: "{{ ((oracle_rp_state.stdout | regex_search('RP_COUNT=([0-9]+)', '\\1') | default(['0'], true) | first) | default('0', true)) | int }}"
+
+        - name: "RESTORE POINT | Assert the database can carry a guaranteed restore point"
+          ansible.builtin.assert:
+            that:
+              - oracle_rp_db_status in ['OPEN', 'MOUNTED']
+              - oracle_rp_log_mode == 'ARCHIVELOG'
+              - oracle_rp_fra_dest | length > 0
+              - oracle_rp_fra_dest != 'NONE'
+            fail_msg: >-
+              Cannot create a GUARANTEE FLASHBACK DATABASE restore point on
+              {{ inventory_hostname }} [{{ sap_sid }}]:
+              status={{ oracle_rp_db_status }}, log_mode={{ oracle_rp_log_mode }},
+              db_recovery_file_dest='{{ oracle_rp_fra_dest }}'. A guaranteed
+              restore point requires an OPEN or MOUNTED instance in ARCHIVELOG
+              mode with a configured fast recovery area. Fix this before the
+              downtime window, or set -e oracle_create_restore_point=false to
+              patch without a flashback rollback anchor.
+            success_msg: >-
+              Prerequisites met - status={{ oracle_rp_db_status }},
+              log_mode={{ oracle_rp_log_mode }}, FRA={{ oracle_rp_fra_dest }}.
+            quiet: true
+
+        - name: "RESTORE POINT | Report an existing restore point and skip creation"
+          ansible.builtin.debug:
+            msg: >-
+              Restore point {{ oracle_restore_point_name }} already exists on
+              {{ inventory_hostname }} [{{ sap_sid }}] - reusing it as the
+              rollback anchor for Oracle {{ oracle_patch_version }}.
+          when: oracle_rp_existing | int > 0
+
+        - name: "RESTORE POINT | Create {{ oracle_restore_point_name }}"
+          ansible.builtin.shell: |
+            set -o pipefail
+            . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+            sqlplus -s / as sysdba <<'EOSQL' 2>&1
+            WHENEVER SQLERROR EXIT 1
+            SET HEADING OFF FEEDBACK OFF PAGESIZE 0 LINESIZE 300 VERIFY OFF ECHO OFF
+            CREATE RESTORE POINT {{ oracle_restore_point_name }} GUARANTEE FLASHBACK DATABASE;
+            EXIT 0
+            EOSQL
+          args:
+            executable: /bin/bash
+          environment: "{{ oracle_rp_env }}"
+          register: oracle_rp_create
+          # ORA-38778 = restore point already exists; a re-run is a no-op.
+          failed_when: >-
+            (oracle_rp_create.rc != 0
+             or (oracle_rp_create.stdout is search('ORA-[0-9]{5}')))
+            and 'ORA-38778' not in oracle_rp_create.stdout
+          changed_when: "'ORA-38778' not in oracle_rp_create.stdout"
+          when: oracle_rp_existing | int == 0
+
+        # Prove the anchor exists and is GUARANTEED - a restore point that was
+        # not created leaves the downtime window with no rollback path.
+        - name: "RESTORE POINT | Confirm the restore point is registered and guaranteed"
+          ansible.builtin.shell: |
+            set -o pipefail
+            . /usr/local/bin/oraenv <<< "{{ sap_sid | upper }}"
+            sqlplus -s / as sysdba <<'EOSQL' 2>&1
+            WHENEVER SQLERROR EXIT 1
+            SET HEADING OFF FEEDBACK OFF PAGESIZE 0 LINESIZE 300 TRIMSPOOL ON VERIFY OFF ECHO OFF
+            SELECT 'RP_VERIFIED=' || name || '|' || guarantee_flashback_database || '|' || scn
+              FROM v$restore_point
+             WHERE UPPER(name) = UPPER('{{ oracle_restore_point_name }}');
+            EXIT 0
+            EOSQL
+          args:
+            executable: /bin/bash
+          environment: "{{ oracle_rp_env }}"
+          register: oracle_rp_verify
+          changed_when: false
+          failed_when: >-
+            oracle_rp_verify.rc != 0
+            or (oracle_rp_verify.stdout is search('ORA-[0-9]{5}'))
+            or ('RP_VERIFIED=' not in oracle_rp_verify.stdout)
+            or ('|YES|' not in oracle_rp_verify.stdout)
+
+        - name: "RESTORE POINT | Summary"
+          ansible.builtin.debug:
+            msg:
+              - "================================================"
+              - "  Pre-patch Guaranteed Restore Point            "
+              - "================================================"
+              - "Host             : {{ inventory_hostname }}"
+              - "Database Role    : {{ database_role | default('primary') }}"
+              - "SID              : {{ sap_sid }}"
+              - "ORACLE_HOME      : {{ oracle_rp_home }}"
+              - "Restore Point    : {{ oracle_restore_point_name }}"
+              - "Registered       : {{ oracle_rp_verify.stdout | trim }}"
+              - "Created this run : {{ 'no - already existed' if (oracle_rp_existing | int > 0) else 'yes' }}"
+              - "Change Number    : {{ change_number }}"
+              - "================================================"
+
+## -----------------------------------------------------------------------------
+## STEP 3.1b - Capture the running ORACLE_HOME before SAP/DB shutdown
+## -----------------------------------------------------------------------------
+- name: Oracle Database - Capture the running ORACLE_HOME
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: false
+  any_errors_fatal: true
+  tags:
+    - run_catsbp
+  tasks:
+    - name: "CURRENT HOME | Resolve ORACLE_HOME from running PMON process"
+      ansible.builtin.shell: |
+        set -o pipefail
+        dirname "$(dirname "$(readlink -f "/proc/$(pgrep -o -f "[o]ra_pmon_{{ target_sid | upper }}")/exe")")"
+      args:
+        executable: /bin/bash
+      register: oracle_catsbp_current_home_raw
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: patching_step == 'run_catsbp'
+      
+# -----------------------------------------------------------------------------
+# STEP 3.2 - Stop the SAP application stack
+# -----------------------------------------------------------------------------
+# Dedicated stage: the SAP application stack must be fully down before the
+# restore point is taken and before catsbp touches the data dictionary.
+# The database itself stays UP here - it is stopped later, inside catsbp.
+- name: SAP Stop - CATSBP Phase
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_*"
+- import_playbook: sap_stop.yml
+  when: patching_step == 'run_catsbp'
+  tags:
+    - run_catsbp
+    - sap_stop
+
+# -----------------------------------------------------------------------------
+# STEP 3.3 - CATSBP / datapatch
+# -----------------------------------------------------------------------------
+- name: Oracle Database - Run CATSBP Offline
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: true
+  gather_subset:
+    - min
+    - env
+  any_errors_fatal: true
+  force_handlers: true
+  # One DB host at a time: never take a primary and its standby through catsbp
+  # concurrently.
+  serial: "{{ oracle_patching_serial | default(1) }}"
+  vars_files:
+    - ../vars/oracle_patching_common.yml
+  vars:
+    sap_sid: "{{ target_sid | upper }}"
+  tags:
+    - run_catsbp
+
+  # Oracle DB work only. OEM blackout is owned by sap_stop.yml / sap_start.yml,
+  # and cluster maintenance-mode is handled outside this playbook.
+  tasks:
+    - name: Oracle Run CATSBP on DB
+      ansible.builtin.include_role:
+        name: oracle_db_patching
+        tasks_from: oracle_run_catsbp.yml
+        apply:
+          tags:
+            - run_catsbp
+      when: patching_step == 'run_catsbp'
+
+# -----------------------------------------------------------------------------
+# STEP 3.4 - Start the SAP application stack
+# -----------------------------------------------------------------------------
+- name: SAP Start - CATSBP Phase
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_*"
+- import_playbook: sap_start.yml
+  when: patching_step == 'run_catsbp'
+  tags:
+    - run_catsbp
+    - sap_start
+
+
+# =============================================================================
+# PHASE 4 - POST-PATCH VALIDATION
+# =============================================================================
+- name: Oracle Database - Postcheck Execution
+  hosts: "sap_{{ target_platform }}_{{ target_env }}_{{ target_sid | lower }}_db"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  gather_facts: true
+  gather_subset:
+    - min
+    - env
+  any_errors_fatal: true
+  vars_files:
+    - ../vars/oracle_patching_common.yml
+  vars:
+    sap_sid: "{{ target_sid | upper }}"
+  tags:
+    - run_catsbp
+    - postcheck
+
+  tasks:
+    - name: Oracle Postcheck DB
+      ansible.builtin.include_role:
+        name: oracle_db_patching
+        tasks_from: db_postcheck.yml
+        apply:
+          tags:
+            - postcheck
+      when: patching_step == 'run_catsbp'
+
+- name: SAP Status Check - Post-patch Phase
+  ansible.builtin.import_playbook: sap_status.yml
+  when: patching_step == 'run_catsbp'
+  tags:
+    - run_catsbp
+    - sap_postcheck

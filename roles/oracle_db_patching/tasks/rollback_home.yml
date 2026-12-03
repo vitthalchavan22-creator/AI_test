@@ -1,0 +1,498 @@
+---
+# =============================================================================
+# Role      : oracle_db_patching
+# Tasks file: rollback_home.yml
+# =============================================================================
+# Purpose
+#   Roll an out-of-place patched database BACK to its previous ORACLE_HOME.
+#
+#   Out-of-place patching never touches the old home - install_gold_image.yml
+#   builds a brand new /oracle/<SID>/<version> tree and oracle_run_catsbp.yml
+#   switches the instance into it. Rolling back is therefore a home switch plus
+#   a datapatch pass, not a restore from backup. Before this file existed the
+#   rollback procedure was a prose comment in a header, to be executed by hand
+#   at 3am (review item H1 / risk R3).
+#
+#   1.  resolve     - find the previous home from the catsbp marker
+#   2.  validate    - the old home is complete and is not the current one
+#   3.  shutdown    - listener + instance, from the CURRENT (patched) home
+#   4.  oratab      - repoint <SID> back to the previous home
+#   5.  dotfiles    - re-render ~oracle/.dbenv* against the previous home
+#   6.  startup     - open the instance from the PREVIOUS home
+#   7.  datapatch   - roll the SBP/RU SQL back out of the data dictionary
+#   8.  utlrp       - recompile
+#   9.  verify      - instance is OPEN and running the previous binaries
+#  10.  marker      - retire the catsbp marker so the patch can be retried
+#
+# Invoked from playbooks/oracle_db_patch_rollback.yml.
+#
+# Requires from the calling play
+#   sap_sid, oracle_patch_version (the version being rolled back FROM),
+#   change_number, and -e oracle_rollback_confirm=true
+#
+# Inventory
+#   Uses only sap_sid, which the existing production inventory already
+#   provides. No new inventory variables.
+#
+# IMPORTANT - what this does NOT do
+#   * It NEVER deletes an ORACLE_HOME. Neither the previous home nor the
+#     patched home is removed, at any point, by any task in this role. A
+#     rollback is rare and the binaries are cheap to keep; removing the
+#     now-unused home is a deliberate manual step for the DBA once the
+#     rollback has been signed off. The only things this file deletes are the
+#     catsbp completion marker (renamed, not removed, by default) and its own
+#     temporary files.
+#   * It does not restore datafiles. If the patch corrupted data, restore from
+#     backup instead; this is a binary + dictionary rollback only.
+#   * It assumes the previous home was not deleted after patching.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 0. Safety gate and input validation
+# -----------------------------------------------------------------------------
+- name: "ROLLBACK | Require explicit confirmation"
+  ansible.builtin.assert:
+    that:
+      - oracle_rollback_confirm | bool
+    fail_msg: >-
+      Refusing to roll back {{ sap_sid | upper }} on {{ inventory_hostname }}.
+      This takes the database DOWN and switches ORACLE_HOME. Re-run with
+      -e oracle_rollback_confirm=true once you have confirmed the change window.
+    success_msg: "Rollback confirmed by the operator."
+    quiet: true
+
+- name: "ROLLBACK | Validate required variables"
+  ansible.builtin.assert:
+    that:
+      - sap_sid is defined and (sap_sid | trim | length == 3)
+      - oracle_patch_version is defined
+      - oracle_patch_version | string is match('^[0-9]+(\.[0-9]+){1,4}$')
+      - change_number is defined and (change_number | string | trim | length > 0)
+      - ansible_env is defined
+    fail_msg: >-
+      rollback_home.yml requires sap_sid, the dotted oracle_patch_version being
+      rolled back FROM, change_number, and a play with gather_facts: true.
+    success_msg: "Rollback inputs validated."
+    quiet: true
+
+- name: "ROLLBACK | Resolve the current (patched) home"
+  ansible.builtin.set_fact:
+    oracle_rb_sid: "{{ sap_sid | upper }}"
+    oracle_rb_current_home: "{{ oracle_target_home }}"
+    oracle_rb_marker: "{{ oracle_target_home }}/catsbpFinished_{{ oracle_patch_version }}.dat"
+    oracle_rb_ts: "{{ ansible_date_time.iso8601_basic_short }}"
+
+# -----------------------------------------------------------------------------
+# 1. Find the previous ORACLE_HOME
+# -----------------------------------------------------------------------------
+# oracle_run_catsbp.yml records "previous_home : <path>" in the completion
+# marker precisely so the rollback does not have to guess.
+- name: "ROLLBACK | Look for the catsbp completion marker"
+  ansible.builtin.stat:
+    path: "{{ oracle_rb_marker }}"
+  register: oracle_rb_marker_stat
+  check_mode: false
+
+- name: "ROLLBACK | Read the marker"
+  ansible.builtin.slurp:
+    src: "{{ oracle_rb_marker }}"
+  register: oracle_rb_marker_raw
+  check_mode: false
+  when: oracle_rb_marker_stat.stat.exists
+
+- name: "ROLLBACK | Determine the home to roll back to"
+  ansible.builtin.set_fact:
+    oracle_rb_previous_home: >-
+      {{ oracle_rollback_target_home
+         | default(
+             ((oracle_rb_marker_raw.content | b64decode)
+              | regex_search('previous_home\s*:\s*(\S+)', '\1') | default([], true) | first)
+             if oracle_rb_marker_stat.stat.exists else '', true) }}
+
+- name: "ROLLBACK | Fail when the previous home cannot be determined"
+  ansible.builtin.fail:
+    msg: >-
+      Cannot determine the previous ORACLE_HOME for {{ oracle_rb_sid }} on
+      {{ inventory_hostname }}.
+      {{ 'The marker ' ~ oracle_rb_marker ~ ' does not exist, so catsbp was
+         never completed against this home - there may be nothing to roll back.'
+         if not oracle_rb_marker_stat.stat.exists
+         else 'The marker exists but contains no readable "previous_home" entry.' }}
+      Pass -e oracle_rollback_target_home=/oracle/<SID>/<old_version> to override.
+  when: (oracle_rb_previous_home | default('') | trim | length) == 0
+
+- name: "ROLLBACK | Refuse to roll back onto the same home"
+  ansible.builtin.assert:
+    that:
+      - oracle_rb_previous_home != oracle_rb_current_home
+    fail_msg: >-
+      Previous home and current home are identical ({{ oracle_rb_current_home }}).
+      Nothing to switch.
+    quiet: true
+
+- name: "ROLLBACK | Build the environment for the previous home"
+  ansible.builtin.set_fact:
+    oracle_rb_env:
+      ORACLE_SID: "{{ oracle_rb_sid }}"
+      ORACLE_HOME: "{{ oracle_rb_previous_home }}"
+      ORACLE_BASE: "{{ oracle_base_path }}"
+      TNS_ADMIN: "{{ oracle_tns_admin | default(oracle_rb_previous_home ~ '/network/admin') }}"
+      LD_LIBRARY_PATH: "{{ oracle_rb_previous_home }}/lib"
+      NLS_LANG: "{{ oracle_nls_lang }}"
+      PATH: "{{ oracle_rb_previous_home }}/bin:{{ oracle_rb_previous_home }}/OPatch:{{ ansible_env.PATH }}"
+
+- name: "ROLLBACK | Verify the previous home is still usable"
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ oracle_rb_previous_home }}/bin/sqlplus"
+    - "{{ oracle_rb_previous_home }}/bin/lsnrctl"
+    - "{{ oracle_rb_previous_home }}/OPatch/datapatch"
+  register: oracle_rb_paths
+  changed_when: false
+  check_mode: false
+
+- name: "ROLLBACK | Assert the previous home is complete"
+  ansible.builtin.assert:
+    that:
+      - oracle_rb_paths.results[0].stat.exists
+      - oracle_rb_paths.results[1].stat.exists
+      - oracle_rb_paths.results[2].stat.exists or not (oracle_rollback_run_datapatch | bool)
+    fail_msg: >-
+      The previous home {{ oracle_rb_previous_home }} is incomplete or was
+      removed after patching. Missing:
+      {{ oracle_rb_paths.results | rejectattr('stat.exists') | map(attribute='item') | list | join(', ') }}.
+      A home switch is not possible - restore from backup instead.
+    success_msg: "Previous home {{ oracle_rb_previous_home }} verified."
+    quiet: true
+
+- name: "ROLLBACK | Plan"
+  ansible.builtin.debug:
+    msg:
+      - "================================================"
+      - "  Oracle OOP Rollback - Plan                    "
+      - "================================================"
+      - "Host             : {{ inventory_hostname }}"
+      - "SID              : {{ oracle_rb_sid }}"
+      - "Change           : {{ change_number }}"
+      - "Rolling back FROM: {{ oracle_rb_current_home }}  (Oracle {{ oracle_patch_version }})"
+      - "Rolling back TO  : {{ oracle_rb_previous_home }}"
+      - "datapatch        : {{ oracle_rollback_run_datapatch | bool }}"
+      - "utlrp            : {{ oracle_rollback_run_utlrp | bool }}"
+      - "DOWNTIME         : yes - the instance is stopped and restarted"
+      - "================================================"
+
+# =============================================================================
+# PROTECTED SEQUENCE
+# =============================================================================
+# H6: in check mode the resolution and validation above still run for real
+# (they are read-only), so a dry run proves the previous home can be found and
+# is intact - then stops before touching anything.
+- name: "ROLLBACK | Check mode - report the plan and make no changes"
+  ansible.builtin.debug:
+    msg:
+      - "CHECK MODE - nothing will be changed on {{ inventory_hostname }}."
+      - "Resolved previous home : {{ oracle_rb_previous_home }}"
+      - "Would stop {{ oracle_rb_sid }}, repoint /etc/oratab, re-render the"
+      - "dotfiles, start from the previous home, run datapatch and retire"
+      - "{{ oracle_rb_marker }}"
+  when: ansible_check_mode
+
+- name: "ROLLBACK | Switch the instance back to {{ oracle_rb_previous_home }}"
+  when: not ansible_check_mode
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  vars:
+    rb_log: "{{ oracle_patch_log_dir }}/rollback_{{ oracle_rb_sid }}_{{ oracle_patch_version }}_{{ oracle_rb_ts }}.log"
+  block:
+
+    # M3: shared with oracle_run_catsbp.yml and db_postcheck.yml
+    - name: "ROLLBACK | Ensure the log directory exists"
+      ansible.builtin.include_tasks: prepare_logdir.yml
+
+    # -- 3. Shutdown from the CURRENT (patched) home -------------------------
+    - name: "ROLLBACK | Stop the listener from the patched home"
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ oracle_rb_current_home }}/bin/lsnrctl stop {{ oracle_listener_name | default('LISTENER') }} 2>&1
+      args:
+        executable: /bin/bash
+      environment:
+        ORACLE_HOME: "{{ oracle_rb_current_home }}"
+        ORACLE_SID: "{{ oracle_rb_sid }}"
+        PATH: "{{ oracle_rb_current_home }}/bin:{{ ansible_env.PATH }}"
+      register: oracle_rb_lsnr_stop
+      failed_when:
+        - oracle_rb_lsnr_stop.rc != 0
+        - "'TNS-01101' not in oracle_rb_lsnr_stop.stdout"
+        - "'No listener' not in oracle_rb_lsnr_stop.stdout"
+      changed_when: oracle_rb_lsnr_stop.rc == 0
+
+    - name: "ROLLBACK | Shutdown immediate from the patched home"
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ oracle_rb_current_home }}/bin/sqlplus -s /nolog <<'EOSQL' 2>&1
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        CONNECT / AS SYSDBA
+        SHUTDOWN IMMEDIATE;
+        EXIT 0
+        EOSQL
+      args:
+        executable: /bin/bash
+      environment:
+        ORACLE_HOME: "{{ oracle_rb_current_home }}"
+        ORACLE_SID: "{{ oracle_rb_sid }}"
+        PATH: "{{ oracle_rb_current_home }}/bin:{{ ansible_env.PATH }}"
+      register: oracle_rb_shutdown
+      failed_when:
+        - oracle_rb_shutdown.rc != 0
+        - "'ORA-01034' not in oracle_rb_shutdown.stdout"
+      changed_when: "'ORA-01034' not in oracle_rb_shutdown.stdout"
+      async: "{{ oracle_rollback_shutdown_timeout | int }}"
+      poll: 15
+
+    # M3: shared with oracle_run_catsbp.yml
+    - name: "ROLLBACK | Wait for the instance to be down"
+      ansible.builtin.include_tasks: wait_instance_down.yml
+      vars:
+        instance_down_sid: "{{ oracle_rb_sid }}"
+
+    # -- 4. Repoint /etc/oratab ----------------------------------------------
+    - name: "ROLLBACK | Repoint /etc/oratab to the previous home"
+      ansible.builtin.lineinfile:
+        path: /etc/oratab
+        regexp: "^{{ oracle_rb_sid }}:"
+        line: "{{ oracle_rb_sid }}:{{ oracle_rb_previous_home }}:N"
+        state: present
+        create: false
+        backup: true
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: "0664"
+      become: true
+      become_user: root
+
+    # -- 5. Dotfiles ----------------------------------------------------------
+    - name: "ROLLBACK | Re-render oracle dotfiles against the previous home"
+      ansible.builtin.template:
+        src: "{{ item.src }}"
+        dest: "{{ oracle_user_home | default('/home/' ~ (oracle_user | default('oracle'))) }}/{{ item.dest }}"
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: "0644"
+        backup: true
+        force: true
+      loop:
+        - { src: "dbenv.sh.j2", dest: ".dbenv.sh" }
+        - { src: "dbenv.csh.j2", dest: ".dbenv.csh" }
+        - { src: "dbenv.sh.j2", dest: ".dbenv_{{ ansible_hostname | upper }}.sh" }
+        - { src: "dbenv.csh.j2", dest: ".dbenv_{{ ansible_hostname | upper }}.csh" }
+      loop_control:
+        label: "{{ item.dest }}"
+      vars:
+        # The dotfile templates build /oracle/$SAP_SID/<oracle_version_dir>, so
+        # the version directory of the previous home is what they need.
+        oracle_version_dir: "{{ oracle_rb_previous_home | basename }}"
+      when: oracle_rollback_update_dotenv | bool
+
+    # -- 6. Start from the PREVIOUS home --------------------------------------
+    - name: "ROLLBACK | Start the instance from the previous home"
+      ansible.builtin.shell: |
+        set -o pipefail
+        sqlplus -s /nolog <<'EOSQL' 2>&1
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        CONNECT / AS SYSDBA
+        STARTUP;
+        SELECT instance_name, status, version FROM v$instance;
+        EXIT 0
+        EOSQL
+      args:
+        executable: /bin/bash
+      environment: "{{ oracle_rb_env }}"
+      register: oracle_rb_startup
+      changed_when: true
+      async: "{{ oracle_rollback_startup_timeout | int }}"
+      poll: 15
+
+    # -- 7. datapatch ---------------------------------------------------------
+    # Switching the home does NOT undo what datapatch wrote into the data
+    # dictionary. Running datapatch from the OLD home makes it compare the SQL
+    # registry against the binaries now in place and roll the SBP/RU SQL back.
+    - name: "ROLLBACK | Run datapatch from the previous home"
+      ansible.builtin.shell: |
+        set -o pipefail
+        {{ oracle_rb_previous_home }}/OPatch/datapatch -verbose 2>&1 | tee -a {{ rb_log | quote }}
+      args:
+        executable: /bin/bash
+      environment: "{{ oracle_rb_env }}"
+      register: oracle_rb_datapatch
+      changed_when: >-
+        ('Rolling back' in oracle_rb_datapatch.stdout) or
+        ('Patch installation complete' in oracle_rb_datapatch.stdout)
+      failed_when: >-
+        oracle_rb_datapatch.rc != 0 or
+        ('Error' in oracle_rb_datapatch.stdout and 'with errors' in oracle_rb_datapatch.stdout)
+      async: "{{ oracle_rollback_datapatch_timeout | int }}"
+      poll: 30
+      when: oracle_rollback_run_datapatch | bool
+
+    - name: "ROLLBACK | Recompile invalid objects (utlrp.sql)"
+      ansible.builtin.shell: |
+        set -o pipefail
+        sqlplus -s /nolog <<'EOSQL' 2>&1 | tee -a {{ rb_log | quote }}
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        CONNECT / AS SYSDBA
+        @?/rdbms/admin/utlrp.sql
+        EXIT 0
+        EOSQL
+      args:
+        executable: /bin/bash
+      environment: "{{ oracle_rb_env }}"
+      register: oracle_rb_utlrp
+      changed_when: oracle_rb_utlrp.rc == 0
+      async: "{{ oracle_rollback_datapatch_timeout | int }}"
+      poll: 30
+      when: oracle_rollback_run_utlrp | bool
+
+    # -- 9. Verify -------------------------------------------------------------
+    - name: "ROLLBACK | Resolve the ORACLE_HOME of the running pmon"
+      ansible.builtin.shell: |
+        set -o pipefail
+        pid=$(pgrep -f "[o]ra_pmon_{{ oracle_rb_sid }}" | head -1)
+        if [ -n "$pid" ]; then
+          readlink -f /proc/$pid/exe | sed 's:/bin/oracle$::'
+        fi
+      args:
+        executable: /bin/bash
+      register: oracle_rb_running_home
+      changed_when: false
+
+    - name: "ROLLBACK | Verify database state after the switch"
+      ansible.builtin.shell: |
+        set -o pipefail
+        sqlplus -s /nolog <<'EOSQL' 2>&1
+        SET HEADING OFF FEEDBACK OFF PAGESIZE 0
+        WHENEVER SQLERROR EXIT SQL.SQLCODE
+        CONNECT / AS SYSDBA
+        SELECT 'DB_STATUS=' || status FROM v$instance;
+        SELECT 'DB_VERSION=' || version_full FROM v$instance;
+        SELECT 'INVALID_COMPONENTS=' || COUNT(*) FROM dba_registry
+         WHERE status NOT IN ('VALID', 'OPTION OFF');
+        EXIT 0
+        EOSQL
+      args:
+        executable: /bin/bash
+      environment: "{{ oracle_rb_env }}"
+      register: oracle_rb_verify
+      changed_when: false
+
+    - name: "ROLLBACK | Assert the rollback succeeded"
+      ansible.builtin.assert:
+        that:
+          - (oracle_rb_running_home.stdout | trim) == oracle_rb_previous_home
+          - (oracle_rb_verify.stdout | regex_search('DB_STATUS=(\S+)', '\1') | default([], true) | first) == 'OPEN'
+          - ((oracle_rb_verify.stdout | regex_search('INVALID_COMPONENTS=([0-9]+)', '\1') | default([], true) | first) | int) == 0
+        fail_msg: >-
+          Rollback verification FAILED on {{ inventory_hostname }}.
+          running_home={{ oracle_rb_running_home.stdout | trim }}
+          (expected {{ oracle_rb_previous_home }}),
+          verify output: {{ oracle_rb_verify.stdout_lines | default([]) | join(' | ') }}
+        success_msg: >-
+          {{ oracle_rb_sid }} is OPEN again from {{ oracle_rb_previous_home }}.
+        quiet: true
+
+    # -- 10. Listener + marker retirement --------------------------------------
+    - name: "ROLLBACK | Start the listener from the previous home"
+      ansible.builtin.shell: |
+        set -o pipefail
+        lsnrctl start {{ oracle_listener_name | default('LISTENER') }} 2>&1
+      args:
+        executable: /bin/bash
+      environment: "{{ oracle_rb_env }}"
+      register: oracle_rb_lsnr_start
+      failed_when:
+        - oracle_rb_lsnr_start.rc != 0
+        - "'TNS-01106' not in oracle_rb_lsnr_start.stdout"
+      changed_when: "'TNS-01106' not in oracle_rb_lsnr_start.stdout"
+
+    # The catsbp marker must not survive: oracle_run_catsbp.yml would see it and
+    # skip the whole phase on the retry, leaving the SID on the old home
+    # forever while reporting success.
+    - name: "ROLLBACK | Retire the catsbp completion marker"
+      ansible.builtin.command:
+        cmd: >-
+          mv {{ oracle_rb_marker | quote }}
+             {{ (oracle_rb_marker ~ '.rolledback-' ~ oracle_rb_ts) | quote }}
+        removes: "{{ oracle_rb_marker }}"
+      when:
+        - oracle_rb_marker_stat.stat.exists
+        - oracle_rollback_keep_marker_backup | bool
+
+    - name: "ROLLBACK | Delete the catsbp completion marker"
+      ansible.builtin.file:
+        path: "{{ oracle_rb_marker }}"
+        state: absent
+      when: not (oracle_rollback_keep_marker_backup | bool)
+
+    - name: "ROLLBACK | Record the rollback in the patch audit trail"
+      ansible.builtin.lineinfile:
+        path: "{{ oracle_patch_log_dir }}/patch_history.log"
+        line: >-
+          {{ ansible_date_time.iso8601 }} | {{ inventory_hostname }} |
+          SID={{ oracle_rb_sid }} | version={{ oracle_patch_version }} |
+          change={{ change_number }} | from={{ oracle_rb_current_home }} |
+          to={{ oracle_rb_previous_home }} | result=ROLLED_BACK
+        create: true
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: "0640"
+
+  rescue:
+    - name: "ROLLBACK RESCUE | Capture the instance and listener state"
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "--- pmon ---"; pgrep -alf "[o]ra_pmon_{{ oracle_rb_sid }}" || echo "instance DOWN"
+        echo "--- oratab ---"; grep -E "^{{ oracle_rb_sid }}:" /etc/oratab || echo "no oratab entry"
+      args:
+        executable: /bin/bash
+      register: oracle_rb_rescue_state
+      changed_when: false
+      failed_when: false
+
+    - name: "ROLLBACK RESCUE | Show state"
+      ansible.builtin.debug:
+        var: oracle_rb_rescue_state.stdout_lines
+
+    - name: "ROLLBACK RESCUE | Fail with recovery guidance"
+      ansible.builtin.fail:
+        msg: >-
+          ROLLBACK FAILED on {{ inventory_hostname }} for {{ oracle_rb_sid }}.
+          The instance may be down and /etc/oratab may point at
+          {{ oracle_rb_previous_home }}. A backup of /etc/oratab was taken
+          before the edit. Manual recovery: set /etc/oratab to the home you
+          intend to run, source ~{{ oracle_user | default('oracle') }}/.dbenv.sh,
+          then STARTUP and run datapatch -verbose from that home.
+          Change {{ change_number }}. Log: {{ rb_log }}
+
+  always:
+    - name: "ROLLBACK | Summary"
+      ansible.builtin.debug:
+        msg:
+          - "================================================"
+          - "  Oracle OOP Rollback - Summary                 "
+          - "================================================"
+          - "Host             : {{ inventory_hostname }}"
+          - "SID              : {{ oracle_rb_sid }}"
+          - "Change           : {{ change_number }}"
+          - "From home        : {{ oracle_rb_current_home }}"
+          - "To home          : {{ oracle_rb_previous_home }}"
+          - "Running from     : {{ oracle_rb_running_home.stdout | default('unknown') | trim }}"
+          - "datapatch        : {{ 'run' if (oracle_rollback_run_datapatch | bool) else 'skipped' }}"
+          - "Marker           : retired to {{ oracle_rb_marker }}.rolledback-{{ oracle_rb_ts }}"
+          - "Log              : {{ rb_log }}"
+          - "----------------------------------------"
+          - "BINARIES RETAINED - nothing was deleted:"
+          - "  previous home (now live) : {{ oracle_rb_previous_home }}"
+          - "  patched home (now idle)  : {{ oracle_rb_current_home }}"
+          - "  Remove the idle home by hand once the rollback is signed off."
+          - "================================================"

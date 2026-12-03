@@ -1,0 +1,23 @@
+---
+- name: "Start OEM Blackout: {{ blackout_name }}"
+  ansible.builtin.shell: >
+    {{ oem_agent_home }}/bin/emctl start blackout {{ blackout_name }} -nodeLevel
+  become: true
+  become_user: monora
+  environment:
+    ORACLE_HOME: "{{ oem_agent_home }}"
+  register: start_bo
+  changed_when: start_bo.rc == 0
+  failed_when:
+    - start_bo.rc != 0
+    - "'error' in start_bo.stdout | lower"
+
+- name: Show blackout start output
+  ansible.builtin.debug:
+    msg: "{{ start_bo.stdout_lines }}"
+
+# NOTE: exact emctl success/failure wording differs slightly between
+# 12c and 13c agents (e.g. "Blackout ... started successfully" vs
+# "Blackout ... successfully started"). Run this once by hand in dev
+# against your agent version and tighten changed_when if you want
+# stricter idempotency text-matching instead of relying on rc only.

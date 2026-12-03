@@ -1,0 +1,62 @@
+############################################################
+# Task: Execute SAPROOT script (Kernel post-processing)
+############################################################
+- name: Run saproot
+  command: "./saproot.sh {{ sap_sid_upper }}"
+  args:
+    chdir: "{{ sapmnt_kernel_dir }}"   # Run script from kernel directory
+
+  register: saproot_result
+
+  become: true
+  become_user: root                   # Requires root privileges
+
+  when:
+    - sap_host_role is defined
+    - sap_host_role == "ascs"         # Only execute on ASCS host
+
+
+############################################################
+# Task: Validate SAPROOT execution
+############################################################
+- name: Fail if saproot failed (will run on ASCS host only)
+  fail:
+    msg: "saproot execution failed on {{ inventory_hostname }}"
+
+  when:
+    - sap_host_role is defined
+    - sap_host_role == "ascs"
+    - saproot_result.rc != 0         # Check return code
+
+
+############################################################
+# Task: Execute ORAROOT for Oracle database systems
+############################################################
+- name: Run oraroot for Oracle DB
+  command: "/usr/sap/{{ sap_sid_upper }}/SYS/exe/run/oraroot.sh {{ sap_sid_upper }} oracle"
+
+  register: oraroot_result
+
+  become: true
+  become_user: root                  # Requires root privileges
+
+  when:
+    - sap_host_role is defined
+    - sap_host_role == "db"          # Only execute on DB host
+    - sap_db_type is defined
+    - sap_db_type | lower == "oracle"  # Only for Oracle DB
+    - sap_db_role == "primary"
+
+
+############################################################
+# Task: Validate ORAROOT execution
+############################################################
+- name: Fail if oraroot failed on DB host
+  fail:
+    msg: "oraroot execution failed on {{ inventory_hostname }}"
+
+  when:
+    - sap_host_role == "db"
+    - sap_db_type | lower == "oracle"
+    - sap_db_role == "primary"
+    - oraroot_result.rc != 0        # Ensure successful execution

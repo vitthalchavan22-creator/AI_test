@@ -1,0 +1,52 @@
+-- ===========================================================================
+-- roles/oracle_db_patching/templates/db_wallet.sql.j2
+-- ===========================================================================
+-- Rendered by roles/oracle_db_patching/tasks/db_wallet.yml and executed on
+-- BOTH primary and dr hosts (a TDE wallet exists on the standby too, and the
+-- out-of-place home switch has to carry it across on both).
+--
+-- Read-only: a single query against v$encryption_wallet, which is a fixed
+-- view and is therefore readable while the instance is only MOUNTED. No
+-- data-dictionary (dba_*) access here, so this is safe on a standby.
+--
+-- Contract (parsed by db_wallet.yml with regex_search - keep on ONE line and
+-- keep the field order):
+--   WALLET_WRL_TYPE=FILE|WALLET_PATH=/path|WALLET_TYPE=LOCAL_AUTOLOGIN|WALLET_STATUS=OPEN
+--
+-- Interpretation (confirmed):
+--   STATUS = OPEN or CLOSED -> wallet present; WRL_PARAMETER is the wallet
+--                              directory, WALLET_TYPE is LOCAL_AUTOLOGIN /
+--                              AUTOLOGIN / PASSWORD / UNKNOWN.
+--   STATUS = NOT_AVAILABLE  -> wallet not present.
+-- The summaries print the line for ALL three states (confirmed decision).
+--
+-- Multi-row v$encryption_wallet (FILE + HSM/OKV on the same instance) is
+-- reduced to one row deterministically: FILE first, then the most useful
+-- status (OPEN before CLOSED before anything else). Without the ordering the
+-- parsed values could flip between runs on the same host.
+-- ===========================================================================
+SET LINESIZE 400
+SET PAGESIZE 0
+SET FEEDBACK OFF
+SET HEADING OFF
+SET TRIMSPOOL ON
+SET VERIFY OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+CONNECT / AS SYSDBA
+
+SELECT 'WALLET_WRL_TYPE=' || NVL(wrl_type, 'UNKNOWN') ||
+       '|WALLET_PATH='    || NVL(wrl_parameter, '') ||
+       '|WALLET_TYPE='    || NVL(wallet_type, 'UNKNOWN') ||
+       '|WALLET_STATUS='  || NVL(status, 'NOT_AVAILABLE')
+  FROM (SELECT wrl_type, wrl_parameter, wallet_type, status
+          FROM v$encryption_wallet
+         ORDER BY CASE WHEN wrl_type = 'FILE' THEN 0 ELSE 1 END,
+                  CASE status
+                    WHEN 'OPEN'   THEN 0
+                    WHEN 'CLOSED' THEN 1
+                    ELSE 2
+                  END)
+ WHERE ROWNUM = 1;
+
+EXIT 0
