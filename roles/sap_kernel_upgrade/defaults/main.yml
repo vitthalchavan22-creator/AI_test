@@ -1,0 +1,6 @@
+sap_sid: ""
+sap_sid_upper: "{{ sap_sid | upper }}"
+sap_sid_lower: "{{ sap_sid | lower }}"
+is_webdisp: false
+kernel_stage_dir: "/erpsoftware/sapops/media/kernelupg/{{ kernel_version }}"
+kernel_extract_dir: "/tmp/kernel_{{ sap_sid_lower }}_{{ kernel_version }}"

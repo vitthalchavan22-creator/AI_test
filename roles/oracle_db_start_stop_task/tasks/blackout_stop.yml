@@ -1,0 +1,52 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/tasks/blackout_stop.yml
+# Lifts the node-level OEM blackout for this host.
+# =============================================================================
+# Same non-fatal policy as blackout_start.yml, but the warning is louder: a
+# blackout that could not be lifted means the database is back in service with
+# monitoring still suppressed, which is the more dangerous direction.
+# =============================================================================
+
+- name: "Stop OEM Blackout: {{ blackout_name }}"
+  ansible.builtin.shell: "{{ oem_agent_home }}/bin/emctl stop blackout {{ blackout_name }}"
+  become: true
+  become_user: "{{ oem_agent_user }}"
+  environment:
+    ORACLE_HOME: "{{ oem_agent_home }}"
+  register: stop_bo
+  changed_when:
+    - stop_bo.rc == 0
+    - "'already' not in (stop_bo.stdout | lower)"
+  failed_when: false
+
+- name: Evaluate the blackout stop result
+  ansible.builtin.set_fact:
+    oem_blackout_failed: >-
+      {{ ((stop_bo.rc != 0) or ('error' in (stop_bo.stdout | lower)))
+         and not ((stop_bo.stdout | lower)
+                  is search(oem_blackout_tolerated_stdout | join('|') | lower)) }}
+
+- name: Show blackout stop output
+  ansible.builtin.debug:
+    msg: "{{ stop_bo.stdout_lines }}"
+
+- name: "WARNING - the OEM blackout could not be lifted"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING - could not lift blackout '{{ blackout_name }}' on
+      {{ inventory_hostname }} (rc={{ stop_bo.rc }}). CONTINUING, but the
+      database is back in service with monitoring still SUPPRESSED. Lift it as
+      soon as the agent is available:
+      sudo -u {{ oem_agent_user }} {{ oem_agent_home }}/bin/emctl stop blackout {{ blackout_name }}
+      emctl said: {{ stop_bo.stdout_lines | default([]) | join(' | ') }}
+  when: oem_blackout_failed | bool
+
+- name: "Fail on blackout error (opt-in)"
+  ansible.builtin.fail:
+    msg: >-
+      OEM blackout '{{ blackout_name }}' could not be lifted and
+      oem_blackout_fail_on_error is true.
+  when:
+    - oem_blackout_failed | bool
+    - oem_blackout_fail_on_error | bool

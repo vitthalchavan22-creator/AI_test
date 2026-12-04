@@ -1,0 +1,214 @@
+############################################################
+# Task: Validate existence of instance executable directory
+############################################################
+- name: Check instance exe directory
+  stat:
+    path: "{{ inst_dir }}/exe"      # Verify critical 'exe' directory
+  register: exe_check
+
+# Fail immediately if expected directory does not exist
+- name: Fail if exe missing
+  fail:
+    msg: "Missing {{ inst_dir }}/exe"
+  when: not exe_check.stat.exists
+
+
+############################################################
+# NON-ASCS INSTANCES (Application Servers)
+############################################################
+
+# Retrieve kernel version for application instances
+#- name: Get instance kernel for app server
+#  shell: |
+#    source ~/.profile
+#    {{ inst_dir }}/exe/disp+work -version
+#
+#  register: inst_kernel
+#  changed_when: false
+#
+#  become: true
+#  become_user: "{{ sap_adm_user }}"
+#
+#  when:
+#    - sap_host_role is defined
+#    - sap_host_role != "ascs"
+
+
+# Display kernel version for application instances
+#- name: Show instance kernel for app server
+#  debug:
+#    var: inst_kernel
+#
+#  when:
+#    - sap_host_role is defined
+#    - sap_host_role != "ascs"
+#    - inst_kernel is defined
+
+- name: Get instance kernel for ABAP app server
+  shell: |
+    source ~/.profile                 # Load SAP environment
+      {{ inst_dir }}/exe/disp+work -version
+  register: inst_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "abap"
+    - sap_host_role is defined
+    - sap_host_role != "ascs"
+
+# Display kernel version for application instances
+- name: Show instance kernel for ABAP app server
+  debug:
+    var: inst_kernel
+
+  when:
+    - sap_host_role is defined
+    - sap_system_type is defined
+    - sap_system_type == "abap"
+    - sap_host_role != "ascs"
+    - inst_kernel is defined
+
+- name: Get instance kernel for JAVA app server
+  shell: |
+    source ~/.profile                 # Load SAP environment
+      {{ inst_dir }}/exe/jstart -version
+  register: inst_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "java"
+    - sap_host_role is defined
+    - sap_host_role != "ascs"
+
+# Display kernel version for application instances
+- name: Show instance kernel for ABAP app server
+  debug:
+    var: inst_kernel
+
+  when:
+    - sap_host_role is defined
+    - sap_system_type is defined
+    - sap_system_type == "java"
+    - sap_host_role != "ascs"
+    - inst_kernel is defined
+
+- name: Get instance kernel for WD server
+  shell: |
+    source ~/.profile                 # Load SAP environment
+      {{ inst_dir }}/exe/sapwebdisp -v
+  register: inst_kernel
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "wd"
+
+# Display kernel version for application instances
+- name: Show instance kernel for ABAP app server
+  debug:
+    var: inst_kernel
+
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "wd"
+    - inst_kernel is defined
+
+
+############################################################
+# ASCS INSTANCE (Central Services)
+############################################################
+
+# Retrieve kernel version for ASCS (message server)
+- name: Get ASCS kernel (msg_server)
+  shell: |
+    source ~/.profile
+    {{ inst_dir }}/exe/msg_server -version
+
+  register: inst_ascs_kernel
+  changed_when: false
+
+  become: true
+  become_user: "{{ sap_adm_user }}"
+
+  when:
+    - sap_host_role is defined
+    - sap_host_role == "ascs"
+
+
+# Display ASCS kernel version
+- name: Show ASCS Instance kernel
+  debug:
+    var: inst_ascs_kernel
+
+  when:
+    - sap_host_role is defined
+    - sap_host_role == "ascs"
+    - inst_ascs_kernel is defined
+
+
+############################################################
+# SAPCPE EXECUTION FOR APPLICATION INSTANCES
+############################################################
+
+# Run sapcpe if kernel mismatch for application instances
+- name: Run sapcpe if mismatch (app instances)
+  when:
+    - sap_host_role is defined
+    - sap_host_role != "ascs"
+    - inst_kernel is defined
+    - inst_kernel.stdout is defined
+    - (inst_kernel.stdout | default('UNKNOWN')) != central_kernel_version
+
+  block:
+
+    # Identify corresponding SAP profile
+    - name: Get profile
+      shell: >
+        ls /usr/sap/{{ sap_sid_upper }}/SYS/profile/{{ sap_sid_upper }}_*_{{ inventory_hostname.split('.')[0] }}
+      register: profile
+      changed_when: false
+
+    # Execute sapcpe to synchronize kernel
+    - name: Run sapcpe
+      shell: |
+        source ~/.profile
+        sapcpe pf={{ profile.stdout_lines[0] }}
+
+      become: true
+      become_user: "{{ sap_adm_user }}"
+
+
+############################################################
+# SAPCPE EXECUTION FOR ASCS INSTANCE
+############################################################
+
+# Run sapcpe if kernel mismatch for ASCS
+- name: Run sapcpe if mismatch (ASCS)
+  when:
+    - sap_host_role is defined
+    - sap_host_role == "ascs"
+    - inst_ascs_kernel is defined
+    - inst_ascs_kernel.stdout != message_central_kernel_version
+
+  block:
+
+    # Identify SAP profile file
+    - name: Get profile
+      shell: >
+        ls /usr/sap/{{ sap_sid_upper }}/SYS/profile/{{ sap_sid_upper }}_*_{{ inventory_hostname.split('.')[0] }}
+      register: profile
+      changed_when: false
+
+    # Execute sapcpe for ASCS instance
+    - name: Run sapcpe
+      shell: |
+        source ~/.profile
+        sapcpe pf={{ profile.stdout_lines[0] }}
+
+      become: true
+      become_user: "{{ sap_adm_user }}"

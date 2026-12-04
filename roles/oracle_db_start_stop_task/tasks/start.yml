@@ -1,0 +1,174 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/tasks/start.yml
+# =============================================================================
+# Oracle database startup (primary + standby/DR) with listener start and
+# optional managed (redo apply) recovery.
+#
+# Instance state, listener discovery and the db_role normalisation are NOT
+# done here - they come from discovery.yml and env_facts.yml so start.yml and
+# stop.yml can never disagree about what they are acting on.
+#
+# Consumed facts (produced by env_facts.yml / discovery.yml):
+#   oracle_sid, oracle_env, db_role, pmon_check, listener_names
+# Optional:
+#   start_DR_recovery - bool, default false. When true (and the host is
+#                       standby/dr), managed recovery is (re)started.
+# =============================================================================
+
+- name: Discover instance state and listener names
+  ansible.builtin.include_tasks:
+    file: discovery.yml
+    apply:
+      tags: [oracle_startup]
+  tags: [oracle_startup]
+
+# H5: was `listener_names.stdout_lines[0]` - only the FIRST discovered listener
+# was started. On a host with a second listener (separate SAP/ASM listener is
+# common) the rest stayed down and SAP work processes could not connect.
+#
+# C4: was `failed_when: false` + `changed_when: "'already' not in stdout"`.
+# That combination reported a FAILED lsnrctl start as "changed/ok" - a green
+# job with a dead listener. Now a non-zero rc fails unless lsnrctl said the
+# listener was already up, and "changed" requires rc 0.
+# Idempotency: a second start finds PMON already running, so both the OPEN and
+# the MOUNT tasks below are skipped by their `pmon_check.rc != 0` condition.
+# This message makes that explicit in the job log instead of leaving the
+# operator to interpret two skipped tasks.
+- name: "Database {{ oracle_sid }} is already running - no startup needed"
+  ansible.builtin.debug:
+    msg: >-
+      {{ oracle_sid }} on {{ inventory_hostname }} is ALREADY RUNNING
+      (pmon present). Startup will be skipped; the listener step below is
+      idempotent and reports "already started" if it is up too.
+  when: pmon_check.rc == 0
+  tags: [oracle_startup]
+
+- name: "Warn when no listener was discovered for {{ oracle_sid }}"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING - no listener.ora entry found under any /etc/oratab home matching
+      '{{ oracle_version }}:N' on {{ inventory_hostname }}. No listener will be
+      started. Set oracle_require_listener=true to make this fatal.
+  when: listener_names.stdout_lines | default([]) | length == 0
+  tags: [oracle_startup]
+
+- name: "Fail when a listener is required but none was discovered"
+  ansible.builtin.fail:
+    msg: >-
+      oracle_require_listener is true but listener discovery returned nothing
+      on {{ inventory_hostname }} for {{ oracle_sid }}.
+  when:
+    - oracle_require_listener | bool
+    - listener_names.stdout_lines | default([]) | length == 0
+  tags: [oracle_startup]
+
+- name: "Start listener {{ item }} for {{ oracle_sid }}"
+  ansible.builtin.shell: "lsnrctl start {{ item }}"
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  loop: "{{ listener_names.stdout_lines | default([]) }}"
+  loop_control:
+    label: "{{ item }}"
+  register: lsnr_start
+  changed_when:
+    - lsnr_start.rc == 0
+    - "'already' not in (lsnr_start.stdout | lower)"
+  failed_when:
+    - lsnr_start.rc != 0
+    - not ((lsnr_start.stdout | lower) is search(oracle_listener_start_ok_messages | join('|') | lower))
+  tags: [oracle_startup]
+
+- name: "Report listener start outcome"
+  ansible.builtin.debug:
+    msg: >-
+      Listener {{ item.item }}:
+      {{ 'started by this run' if item.rc == 0 else 'was ALREADY STARTED - no action' }}
+  loop: "{{ lsnr_start.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: lsnr_start.results is defined
+  tags: [oracle_startup]
+
+- name: "Start database in OPEN mode (primary: {{ oracle_sid }})"
+  ansible.builtin.shell: |
+    sqlplus -s / as sysdba <<'EOF'
+    whenever sqlerror exit failure
+    startup;
+    exit;
+    EOF
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  args:
+    executable: /bin/bash
+  register: db_start_open
+  when:
+    - db_role == 'primary' or (sap_db_role is defined and sap_db_role | lower == 'primary')
+    - pmon_check.rc != 0
+  changed_when: "'Database opened' in db_start_open.stdout"
+  failed_when:
+    - db_start_open.rc != 0
+    - "'ORA-01081' not in db_start_open.stdout"   # already started, harmless
+  tags: [oracle_startup, primary]
+
+- name: Show primary startup output
+  ansible.builtin.debug:
+    msg: "{{ db_start_open.stdout_lines }}"
+  when:
+    - db_start_open is not skipped
+    - db_start_open.stdout is defined
+  tags: [oracle_startup, primary]
+
+- name: "Start database in MOUNT mode (standby/DR: {{ oracle_sid }})"
+  ansible.builtin.shell: |
+    sqlplus -s / as sysdba <<'SQL'
+    whenever sqlerror exit failure
+    startup mount;
+    exit;
+    SQL
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  args:
+    executable: /bin/bash
+  register: db_start_dr
+  when:
+    - db_role == 'standby' or (sap_db_role is defined and sap_db_role | lower == 'dr')
+    - pmon_check.rc != 0
+  changed_when: "'Database mounted' in db_start_dr.stdout"
+  failed_when:
+    - db_start_dr.rc != 0
+    - "'ORA-01081' not in db_start_dr.stdout"   # already mounted, harmless
+  tags: [oracle_startup, standby]
+
+- name: Show standby/DR mount output
+  ansible.builtin.debug:
+    msg: "{{ db_start_dr.stdout_lines }}"
+  when:
+    - db_start_dr is not skipped
+    - db_start_dr.stdout is defined
+  tags: [oracle_startup, standby]
+
+- name: "Start managed (redo apply) recovery on standby/DR: {{ oracle_sid }} (optional)"
+  ansible.builtin.shell: |
+    sqlplus -s / as sysdba <<'SQL'
+    whenever sqlerror exit failure
+    alter database recover managed standby database disconnect from session;
+    exit;
+    SQL
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  args:
+    executable: /bin/bash
+  register: mrp_start
+  when:
+    - db_role == 'standby' or (sap_db_role is defined and sap_db_role | lower == 'dr')
+    - start_DR_recovery | default(false) | bool
+  changed_when: "'Database altered' in mrp_start.stdout"
+  failed_when:
+    - mrp_start.rc != 0
+    - "'ORA-16037' not in mrp_start.stdout"   # already applying redo, harmless
+  tags: [oracle_startup, standby, recovery]

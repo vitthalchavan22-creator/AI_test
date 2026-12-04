@@ -1,0 +1,68 @@
+---
+# =============================================================================
+# roles/oracle_db_patching/tasks/read_invalid_baseline.yml
+# =============================================================================
+# H7: resolve the invalid-object tolerance used by the catsbp and postcheck
+# assertions.
+#
+# Before this existed, both phases asserted against a hardcoded
+# oracle_catsbp_max_invalid_objects (default 0). Any database carrying
+# pre-existing invalid objects - which is most real SAP databases - therefore
+# failed its post-patch check AFTER catsbp had already run, in the middle of
+# the downtime window, for a condition that had nothing to do with the patch.
+#
+# db_precheck.yml writes the pre-patch count to oracle_invalid_baseline_file.
+# This file turns that into:
+#
+#   oracle_invalid_effective_max = max( baseline + allowed_increase,
+#                                       oracle_catsbp_max_invalid_objects )
+#
+# so the assertion answers "did patching make it worse?" instead of "is this
+# database perfect?". An explicit oracle_catsbp_max_invalid_objects override
+# still wins if it is higher, and a missing baseline falls back to it exactly
+# as before.
+#
+# Sets: oracle_invalid_baseline (-1 when unknown), oracle_invalid_effective_max
+# =============================================================================
+
+- name: "BASELINE | Look for a pre-patch invalid-object baseline"
+  ansible.builtin.stat:
+    path: "{{ oracle_invalid_baseline_file }}"
+  register: oracle_invalid_baseline_stat
+  changed_when: false
+  check_mode: false
+  when: oracle_use_invalid_baseline | bool
+
+- name: "BASELINE | Read the baseline"
+  ansible.builtin.slurp:
+    src: "{{ oracle_invalid_baseline_file }}"
+  register: oracle_invalid_baseline_raw
+  when:
+    - oracle_use_invalid_baseline | bool
+    - oracle_invalid_baseline_stat.stat.exists | default(false)
+
+- name: "BASELINE | Resolve the effective invalid-object tolerance"
+  ansible.builtin.set_fact:
+    oracle_invalid_baseline: >-
+      {{ ((oracle_invalid_baseline_raw.content | b64decode
+           | regex_search('INVALID_OBJECTS=([0-9]+)', '\1') | default([], true) | first) | int)
+         if (oracle_invalid_baseline_raw.content is defined) else -1 }}
+
+- name: "BASELINE | Compute the tolerance"
+  ansible.builtin.set_fact:
+    oracle_invalid_effective_max: >-
+      {{ [ ((oracle_invalid_baseline | int) + (oracle_invalid_allowed_increase | int)),
+           (oracle_catsbp_max_invalid_objects | int) ] | max
+         if (oracle_invalid_baseline | int) >= 0
+         else (oracle_catsbp_max_invalid_objects | int) }}
+
+- name: "BASELINE | Report the tolerance in use"
+  ansible.builtin.debug:
+    msg: >-
+      Invalid-object tolerance for {{ sap_sid | upper }} on {{ inventory_hostname }}:
+      {{ oracle_invalid_effective_max }}
+      ({{ 'baseline ' ~ oracle_invalid_baseline ~ ' from the precheck + '
+          ~ oracle_invalid_allowed_increase ~ ' allowed increase'
+          if (oracle_invalid_baseline | int) >= 0
+          else 'no precheck baseline found - falling back to
+                oracle_catsbp_max_invalid_objects' }}).

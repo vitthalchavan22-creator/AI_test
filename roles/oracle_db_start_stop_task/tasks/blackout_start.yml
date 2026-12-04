@@ -1,0 +1,66 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/tasks/blackout_start.yml
+# Starts a node-level OEM blackout for this host.
+# =============================================================================
+# Failure policy: an unreachable or dead OEM agent must NOT abort the database
+# action (oem_blackout_fail_on_error, default false). The command therefore
+# never fails the task; the outcome is evaluated afterwards and surfaced as a
+# warning, so the run continues but nobody is left assuming monitoring was
+# suppressed when it was not.
+# =============================================================================
+
+- name: "Start OEM Blackout: {{ blackout_name }}"
+  ansible.builtin.shell: >
+    {{ oem_agent_home }}/bin/emctl start blackout {{ blackout_name }} -nodeLevel
+    {{ ('-d ' ~ oem_blackout_duration) if (oem_blackout_duration | default('') | trim | length > 0) else '' }}
+  become: true
+  become_user: "{{ oem_agent_user }}"
+  environment:
+    ORACLE_HOME: "{{ oem_agent_home }}"
+  register: start_bo
+  changed_when:
+    - start_bo.rc == 0
+    - "'already' not in (start_bo.stdout | lower)"
+  failed_when: false
+
+- name: Evaluate the blackout start result
+  ansible.builtin.set_fact:
+    oem_blackout_failed: >-
+      {{ ((start_bo.rc != 0) or ('error' in (start_bo.stdout | lower)))
+         and not ((start_bo.stdout | lower)
+                  is search(oem_blackout_tolerated_stdout | join('|') | lower)) }}
+
+- name: Show blackout start output
+  ansible.builtin.debug:
+    msg: "{{ start_bo.stdout_lines }}"
+
+- name: "WARNING - the OEM blackout could not be started"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING - could not start blackout '{{ blackout_name }}' on
+      {{ inventory_hostname }} (rc={{ start_bo.rc }}). The OEM agent is
+      probably down or unreachable. CONTINUING with the database action, but
+      monitoring is NOT suppressed - expect alerts for the duration of this
+      maintenance. emctl said: {{ start_bo.stdout_lines | default([]) | join(' | ') }}
+  when: oem_blackout_failed | bool
+
+- name: "Fail on blackout error (opt-in)"
+  ansible.builtin.fail:
+    msg: >-
+      OEM blackout '{{ blackout_name }}' could not be started and
+      oem_blackout_fail_on_error is true.
+  when:
+    - oem_blackout_failed | bool
+    - oem_blackout_fail_on_error | bool
+
+- name: Warn when the blackout has no expiry
+  ansible.builtin.debug:
+    msg: >-
+      NOTE - blackout '{{ blackout_name }}' was started with no duration, so it
+      persists until something lifts it. Set oem_blackout_duration (e.g.
+      "08:00") once the -d argument format is confirmed for this agent, so a
+      forgotten blackout cannot leave {{ inventory_hostname }} unmonitored.
+  when:
+    - not (oem_blackout_failed | bool)
+    - oem_blackout_duration | default('') | trim | length == 0

@@ -1,0 +1,64 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/tasks/discovery.yml
+# =============================================================================
+# DEDUPLICATION: these three tasks existed twice, byte-for-byte identical, in
+# roles/db_listener_ctl/tasks/start.yml and .../stop.yml. They are defined once
+# here and included by both, so instance-state and listener discovery can no
+# longer drift apart between the start and the stop path (the source files even
+# carried a comment warning about exactly that risk).
+#
+# Produces:
+#   pmon_check     - registered result; rc == 0 means the instance is UP
+#   listener_names - registered result; .stdout_lines holds discovered names
+#
+# Included with `apply: tags:` so the caller keeps the original per-direction
+# tags (oracle_startup / oracle_shutdown).
+# =============================================================================
+
+# M2: was `ps -ef | grep '[p]mon_<SID>'`. `ps -ef` truncates its output at the
+# terminal width on some platforms, so a long command line could hide the
+# process and the play would conclude "instance down" and try to start a
+# running instance. pgrep matches the full command line and needs no pipeline.
+# Contract is unchanged: rc == 0 means the instance is UP.
+- name: Check whether instance is up by PMON process
+  ansible.builtin.shell: |
+    set -o pipefail
+    pgrep -f "ora_pmon_{{ oracle_sid }}"
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user }}"
+  register: pmon_check
+  changed_when: false
+  failed_when: false
+  # H6: read-only - run it under --check so the dry run reports the real
+  # instance state instead of "skipped".
+  check_mode: false
+
+# Looks for listener.ora files under Oracle homes listed in /etc/oratab whose
+# autostart flag is 'N' and whose home path matches oracle_version, so startup
+# and shutdown always target the same listeners.
+# CHANGE: the literal '19:N' is now '{{ oracle_version }}:N'. oracle_version
+# defaults to "19", so the rendered command is byte-identical to the original -
+# the source roles documented this variable but never actually used it.
+- name: Collect listener names from listener.ora
+  become: true
+  become_user: "{{ oracle_user }}"
+  ansible.builtin.shell: |
+    for db_home in $(grep -v '^#' /etc/oratab | grep '{{ oracle_version }}:N' | cut -d: -f2 | sort -u); do
+      f="$db_home/network/admin/listener.ora"
+      [ -f "$f" ] && grep -E '^[A-Za-z0-9_]+[[:space:]]*=' "$f" | grep -v '^SID_LIST' | head -1 | cut -d= -f1 | tr -d '[:space:]'
+    done | sort -u
+  register: listener_names
+  changed_when: false
+  check_mode: false
+
+# M9: this one is pure troubleshooting noise - the discovered names already
+# appear in the "Start/Stop listener <name>" task titles. The sqlplus output
+# debugs in start.yml/stop.yml are deliberately NOT gated: operators need the
+# startup/shutdown text in the AWX job log.
+- name: Debug listeners
+  ansible.builtin.debug:
+    var: listener_names.stdout_lines
+    verbosity: 1

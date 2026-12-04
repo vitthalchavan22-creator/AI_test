@@ -1,0 +1,38 @@
+---
+- name: Initialize parsed process list
+  ansible.builtin.set_fact:
+    sap_all_processes: []
+
+- name: Parse sapcontrol output per instance
+  ansible.builtin.set_fact:
+    sap_all_processes: "{{ sap_all_processes + parsed_processes }}"
+
+  vars:
+    lines: "{{ item.stdout_lines | default([]) }}"
+
+    # Find index of header line
+    header_index: >-
+      {{
+        lines.index(
+          lines | select('search', '^name,') | list | first
+        )
+      }}
+
+    # Extract only process rows (after header)
+    process_lines: "{{ lines[header_index + 1:] }}"
+
+    # Convert CSV lines to structured dict
+    parsed_processes: >-
+      {{
+        process_lines | map('split', ',') | map('list') | map('trim') |
+        map('community.general.dict', ['name','description','dispstatus','textstatus','starttime','elapsedtime','pid'])
+        | list
+      }}
+
+  loop: "{{ sap_control_output }}"
+  loop_control:
+    label: "Parsing instance {{ item.instance_nr }}"
+
+- name: Display parsed SAP process status
+  ansible.builtin.debug:
+    var: sap_all_processes

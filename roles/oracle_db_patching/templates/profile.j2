@@ -1,0 +1,17 @@
+# reset the -u option for HP
+case `uname` in
+  HP*)
+    if [ -o "nounset" ]; then
+      set +u
+  fi
+  ;;
+esac
+# RDBMS environment
+# @(#) $Id: //bas/721_REL/src/krn/tpls/ind/DBSRC.SH#1 $ SAP
+# derive SAP_SID (uppercase) from the sap_sid variable passed in
+SAP_SID=`echo $sap_sid | tr '[:lower:]' '[:upper:]'`; export SAP_SID
+if [ -f $HOME/.dbenv_`hostname`.sh ]; then
+     . $HOME/.dbenv_`hostname`.sh
+elif [ -f $HOME/.dbenv.sh ]; then
+     . $HOME/.dbenv.sh
+fi

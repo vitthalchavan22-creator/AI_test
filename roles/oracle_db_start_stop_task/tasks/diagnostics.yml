@@ -1,0 +1,89 @@
+---
+# =============================================================================
+# roles/oracle_db_start_stop_task/tasks/diagnostics.yml
+# =============================================================================
+# Best-effort evidence collection, run from the rescue path in tasks/main.yml
+# when a start or stop fails.
+#
+# Every task here is failed_when:false / changed_when:false - diagnostics must
+# never mask or replace the original failure, they only add context to it. The
+# real failure is re-raised by the caller afterwards.
+#
+# Nothing in this file requires inventory variables: ORACLE_SID / ORACLE_HOME
+# come from the environment discovered in env_facts.yml.
+# =============================================================================
+
+- name: "DIAG | Instance process state"
+  ansible.builtin.shell: |
+    set -o pipefail
+    pgrep -alf "ora_pmon_{{ oracle_sid }}" || echo "NO PMON PROCESS - instance is DOWN"
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user }}"
+  register: diag_pmon
+  changed_when: false
+  failed_when: false
+
+- name: "DIAG | Listener status"
+  ansible.builtin.shell: |
+    set -o pipefail
+    lsnrctl status {{ item }} 2>&1 | head -20
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  loop: "{{ listener_names.stdout_lines | default([]) }}"
+  loop_control:
+    label: "{{ item }}"
+  register: diag_lsnr
+  changed_when: false
+  failed_when: false
+
+- name: "DIAG | /etc/oratab entry for {{ oracle_sid }}"
+  ansible.builtin.shell: |
+    set -o pipefail
+    grep -E "^{{ oracle_sid }}:" /etc/oratab || echo "NO ORATAB ENTRY for {{ oracle_sid }}"
+  args:
+    executable: /bin/bash
+  register: diag_oratab
+  changed_when: false
+  failed_when: false
+
+- name: "DIAG | Tail of the alert log"
+  ansible.builtin.shell: |
+    set -o pipefail
+    alert=$(find "${ORACLE_BASE:-/oracle}" -name "alert_{{ oracle_sid }}.log" -type f 2>/dev/null | head -1)
+    if [ -n "$alert" ]; then
+      echo "### $alert"
+      tail -n {{ oracle_alert_log_tail_lines | int }} "$alert"
+    else
+      echo "alert_{{ oracle_sid }}.log not found under ${ORACLE_BASE:-/oracle}"
+    fi
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user }}"
+  environment: "{{ oracle_env }}"
+  register: diag_alert
+  changed_when: false
+  failed_when: false
+
+- name: "DIAG | Collected evidence"
+  ansible.builtin.debug:
+    msg:
+      - "=============== FAILURE DIAGNOSTICS ==============="
+      - "host          : {{ inventory_hostname }}"
+      - "action        : {{ db_action | default('n/a') }}"
+      - "ORACLE_SID    : {{ oracle_sid | default('n/a') }}"
+      - "ORACLE_HOME   : {{ oracle_home | default('n/a') }}"
+      - "--- pmon ---"
+      - "{{ diag_pmon.stdout_lines | default([]) }}"
+      - "--- oratab ---"
+      - "{{ diag_oratab.stdout_lines | default([]) }}"
+      - "--- listeners ---"
+      - "{{ diag_lsnr.results | default([]) | map(attribute='stdout_lines') | list }}"
+      - "--- alert log tail ---"
+      - "{{ diag_alert.stdout_lines | default([]) }}"
+      - "==================================================="

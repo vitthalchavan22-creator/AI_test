@@ -1,0 +1,18 @@
+---
+oracle_sid: "{{ sap_sid | upper }}"
+ORACLE_SID: "{{ oracle_sid | upper }}"
+# roles/db_healthcheck/defaults/main.yml
+#
+# Previously held two keys that did nothing:
+#   ansible_cfg_defaults:      (null, not an Ansible variable)
+#   ansible_remote_tmp: /tmp   (the real setting is `remote_tmp` in ansible.cfg,
+#                               not a play/role variable)
+# The intent behind the second one - keeping the remote temp directory
+# writable when becoming the unprivileged oracle user - is now handled properly
+# by `remote_tmp` in ansible.cfg.
+#
+# This role takes ORACLE_SID / ORACLE_HOME / oracle_env from the shared
+# environment discovery it includes (oracle_db_start_stop_task/env_facts.yml),
+# and the Data Guard branch from sap_db_role / database_role in inventory, so
+# it has no defaults of its own.
+

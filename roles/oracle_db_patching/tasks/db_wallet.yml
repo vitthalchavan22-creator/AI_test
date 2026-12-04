@@ -1,0 +1,109 @@
+---
+# =============================================================================
+# roles/oracle_db_patching/tasks/db_wallet.yml
+# =============================================================================
+# Query the Oracle (TDE) encryption wallet and publish the result as facts.
+#
+# Runs on BOTH primary and dr hosts - the wallet exists on the standby too and
+# the out-of-place home switch has to carry it into the new home on both.
+# v$encryption_wallet is a fixed view, so this is safe against a MOUNTED
+# standby; no dba_* access is involved.
+#
+# Include with:
+#   - name: "PRECHECK | Check the Oracle encryption wallet"
+#     ansible.builtin.include_tasks: db_wallet.yml
+#     vars:
+#       oracle_wallet_env: "{{ oracle_precheck_env }}"
+#
+# Sets (always defined afterwards, so summaries can reference them safely):
+#   oracle_wallet_status    OPEN | CLOSED | NOT_AVAILABLE | UNKNOWN
+#   oracle_wallet_present   bool - true for OPEN and CLOSED
+#   wallet_directory_path   WRL_PARAMETER (the wallet directory)
+#   oracle_wallet_type      LOCAL_AUTOLOGIN | AUTOLOGIN | PASSWORD | UNKNOWN
+#   oracle_wallet_wrl_type  FILE | HSM | OKV | UNKNOWN
+#   oracle_wallet_summary   one preformatted line for the phase summaries
+#
+# Optional:
+#   oracle_wallet_env       environment dict for sqlplus (required in practice)
+#   oracle_wallet_sql_path  override the rendered temp SQL path
+# =============================================================================
+
+- name: "WALLET | Render the v$encryption_wallet query"
+  ansible.builtin.template:
+    src: db_wallet.sql.j2
+    dest: "{{ oracle_wallet_sql_file }}"
+    mode: "0640"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+
+- name: "WALLET | Query v$encryption_wallet"
+  ansible.builtin.shell: |
+    set -o pipefail
+    sqlplus -s /nolog @{{ oracle_wallet_sql_file }} 2>&1
+  args:
+    executable: /bin/bash
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  environment: "{{ oracle_wallet_env | default({}) }}"
+  register: oracle_wallet_raw
+  changed_when: false
+  # A wallet query must never abort a patch phase: an instance without TDE, or
+  # one that cannot answer the query, is reported as UNKNOWN and the phase
+  # continues. The parse below turns "no output" into a visible warning.
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: "WALLET | Parse the wallet attributes"
+  ansible.builtin.set_fact:
+    oracle_wallet_wrl_type: >-
+      {{ (oracle_wallet_stdout | regex_search('WALLET_WRL_TYPE=([^|\r\n]*)', '\1')
+          | default([], true) | first | default('UNKNOWN', true)) | trim }}
+    wallet_directory_path: >-
+      {{ (oracle_wallet_stdout | regex_search('WALLET_PATH=([^|\r\n]*)', '\1')
+          | default([], true) | first | default('', true)) | trim }}
+    oracle_wallet_type: >-
+      {{ (oracle_wallet_stdout | regex_search('WALLET_TYPE=([^|\r\n]*)', '\1')
+          | default([], true) | first | default('UNKNOWN', true)) | trim }}
+    oracle_wallet_status: >-
+      {{ (oracle_wallet_stdout | regex_search('WALLET_STATUS=([^|\r\n]*)', '\1')
+          | default([], true) | first | default('UNKNOWN', true)) | trim }}
+  vars:
+    oracle_wallet_stdout: "{{ oracle_wallet_raw.stdout | default('') }}"
+
+- name: "WALLET | Derive presence and the summary line"
+  ansible.builtin.set_fact:
+    oracle_wallet_present: "{{ oracle_wallet_status in ['OPEN', 'CLOSED'] }}"
+    # Confirmed decision: the summaries print the wallet line for ALL statuses
+    # (OPEN, CLOSED and NOT_AVAILABLE), never conditionally hidden.
+    oracle_wallet_summary: >-
+      {{ oracle_wallet_status }} -
+      {{ oracle_wallet_detail[oracle_wallet_status] | default(oracle_wallet_detail['UNKNOWN']) }}
+  vars:
+    oracle_wallet_detail:
+      OPEN: >-
+        wallet present ({{ oracle_wallet_wrl_type }}), type {{ oracle_wallet_type }},
+        directory {{ wallet_directory_path | default('unknown', true) }}
+      CLOSED: >-
+        wallet present but CLOSED ({{ oracle_wallet_wrl_type }}), type {{ oracle_wallet_type }},
+        directory {{ wallet_directory_path | default('unknown', true) }}
+      NOT_AVAILABLE: "no wallet configured on this instance"
+      UNKNOWN: "wallet status could not be determined - see the task output above"
+
+- name: "WALLET | Warn when the wallet query returned nothing usable"
+  ansible.builtin.debug:
+    msg: >-
+      WARNING - v$encryption_wallet could not be read on {{ inventory_hostname }}
+      [{{ sap_sid | upper }}]. Wallet state is UNKNOWN, so the out-of-place
+      wallet copy has nothing to act on. sqlplus output:
+      {{ oracle_wallet_raw.stdout_lines | default([]) | join(' | ') }}
+  when:
+    - not ansible_check_mode
+    - oracle_wallet_status == 'UNKNOWN'
+
+- name: "WALLET | Remove the rendered wallet query"
+  ansible.builtin.file:
+    path: "{{ oracle_wallet_sql_file }}"
+    state: absent
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  when: oracle_catsbp_cleanup_sql | bool

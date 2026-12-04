@@ -1,0 +1,271 @@
+---
+oracle_sid: "{{ sap_sid | upper }}"
+ORACLE_SID: "{{ oracle_sid | upper }}"
+oracle_db_host_group: "{{ hosts }}"
+# =============================================================================
+# roles/oracle_db_patching/defaults/main.yml
+# =============================================================================
+# Centralizes values that were hardcoded and duplicated across
+# db_precheck.yml, dbenv.sh.j2 and dbenv.csh.j2, and adds everything the new
+# oracle_run_catsbp.yml / db_postcheck.yml task files need.
+# Override per environment in group_vars/ or host_vars/.
+# =============================================================================
+
+# -- OS identity --------------------------------------------------------------
+oracle_user: "oracle"
+oracle_dba_group: "dba"
+oracle_listener_name: "LISTENER_{{ ORACLE_SID }}"
+
+# -- ORACLE_HOME layout -------------------------------------------------------
+# Version sub-directory used when rendering the oracle user's dotfiles
+# (dbenv.sh.j2 / dbenv.csh.j2) and by the legacy db_precheck sqlplus path:
+#   /oracle/<SID>/<oracle_version_dir>
+# The templates used to hardcode "19". After the out-of-place switch,
+# oracle_run_catsbp.yml re-renders the dotfiles with
+# oracle_version_dir = oracle_patch_version so the shell environment follows
+# the new home instead of pointing back at the old one.
+oracle_version_dir: "19"
+
+# /oracle/<SID>
+oracle_base_path: "/oracle/{{ sap_sid | upper }}"
+
+# The home the patch is being applied TO. install_gold_image.yml installs into
+# /oracle/<SID>/<oracle_patch_version>, so catsbp/postcheck must target the
+# same path. Set oracle_home_dir in inventory if your naming differs
+# (e.g. /oracle/<SID>/19).
+oracle_target_home: "{{ oracle_home_dir | default(oracle_base_path ~ '/' ~ oracle_patch_version) }}"
+
+# TNS_ADMIN if it is not <ORACLE_HOME>/network/admin.
+# oracle_tns_admin: "/oracle/{{ sap_sid | upper }}/network/admin"
+
+# -- Gold Image installation media (review item H9) ---------------------------
+# These were hardcoded inside the RUNINSTALLER shell block, so the role only
+# worked on hosts that stage media exactly the way one landscape does, and it
+# would silently target the wrong OS release on OL9.
+oracle_stage_root: "/backup/stage/{{ oracle_patch_version }}"
+oracle_stage_software: "{{ oracle_stage_root }}/SOFTWARE"
+oracle_stage_sbp_opatch: "{{ oracle_stage_root }}/SBP/OPATCH"
+oracle_stage_sbp_giru: "{{ oracle_stage_root }}/SBP/GIRU"
+oracle_stage_runinstaller: "{{ oracle_stage_root }}/RUNINSTALLER"
+
+# The SAP RUNINSTALLER wrapper and the base release image it installs from.
+oracle_runinstaller_bin: "{{ oracle_stage_runinstaller }}/SAP/RUNINSTALLER"
+oracle_base_image_dir: "{{ oracle_stage_software }}/LINUX_X86_64/db_home"
+oracle_base_image_zip: "LINUX.X64_193000_db_home.zip"
+
+# Cluster Verification Utility distribution override. "OL8" was hardcoded -
+# set this to OL9 (or the matching value) before patching on a newer release,
+# otherwise the prereq checks are evaluated against the wrong distribution.
+oracle_cv_assume_distid: "OL8"
+
+# OS groups passed to RUNINSTALLER.
+oracle_osgroup_dba: "dba"
+oracle_osgroup_oper: "oper"
+oracle_osgroup_backupdba: "oper"
+
+# RUNINSTALLER flags.
+# WARNING: ignoring prereq warnings hides real findings (kernel params, memory,
+# missing RPMs). Kept true to preserve current behaviour - set false in
+# non-production first and read the CVU output.
+oracle_goldimage_ignore_prereq_warnings: true
+oracle_goldimage_create_link: false
+oracle_goldimage_marker: "goldimageFinished.dat"
+
+# Gold Image install runs async; 5400s = 90 minutes. Raise for slow storage -
+# on timeout Ansible kills the job mid-write.
+oracle_goldimage_timeout: 5400
+
+# -- MOPatch (install_gold_image.yml) -----------------------------------------
+# The staged SAP bundle archive is discovered by glob so a new patch level
+# needs no code change: the archive name (e.g. SAP19P_2310.ZIP) and the
+# directory it unpacks into (SAP19P_2310) are both derived from the match.
+# Exactly one file must match, otherwise the play fails with the list it found.
+oracle_mopatch_archive_glob: "SAP*P*.ZIP"
+# Idempotent by default: a <ORACLE_HOME>/mopatchFinished_<bundle>.dat marker
+# skips re-staging. Re-running the moves blindly would push the freshly
+# installed MOPatch directory into the -pre- backup name.
+oracle_mopatch_force: false
+oracle_mopatch_timeout: 7200
+
+# -- Encryption wallet --------------------------------------------------------
+# Temporary SQL rendered by tasks/db_wallet.yml (removed again by the same
+# file when oracle_catsbp_cleanup_sql is true).
+oracle_wallet_sql_file: "{{ oracle_patch_log_dir }}/wallet_check_{{ sap_sid | upper }}.sql"
+
+# -- Precheck -----------------------------------------------------------------
+oracle_precheck_min_free_gb: 20
+oracle_precheck_cleanup_sql: true
+
+# -- CATSBP / datapatch (oracle_run_catsbp.yml) -------------------------------
+# Which post-install steps to run.
+# NOTE: catsbp.sql has been removed from this project. The SAP Bundle Patch is
+# driven by the sapbundle/catsbp binary in the NEW home (oracle_catsbp_driver),
+# not by a rendered SQL wrapper, so there is no oracle_catsbp_script* any more.
+oracle_catsbp_run_driver: true          # <NEW_HOME>/sapbundle/catsbp
+oracle_catsbp_run_datapatch: true       # $ORACLE_HOME/OPatch/datapatch -verbose
+oracle_catsbp_run_utlrp: true           # ?/rdbms/admin/utlrp.sql
+
+# The SAP Bundle Patch driver inside the NEW home. Primary only.
+oracle_catsbp_driver: "{{ oracle_target_home }}/sapbundle/catsbp"
+
+# Overall-status string that means "the bundle did not finish". Matched against
+# the driver output; a hit fails the play with the log path (no auto-retry).
+oracle_catsbp_incomplete_pattern: "INCOMPLETE"
+
+# ORACLE_HOME softlink created before the shutdown: <ORACLE_BASE>/19 -> new
+# home. dr hosts are linked before primary hosts (see oracle_run_catsbp.yml).
+oracle_catsbp_manage_softlink: true
+oracle_catsbp_softlink_dest: "{{ oracle_base_path }}/19"
+# A SYMLINKED oracle_catsbp_softlink_dest is simply repointed, even when
+# /etc/oratab names it as the current home - that is the normal SAP
+# out-of-place layout. When it is a REAL directory the play stops instead,
+# because replacing it would destroy the rollback target. Set this true to let
+# the role rename it to <dest>_pre_<timestamp> and continue.
+oracle_catsbp_softlink_replace_dir: false
+oracle_osgroup_oinstall: "oinstall"
+
+# Instance handling.
+oracle_catsbp_shutdown_mode: "immediate"   # immediate | transactional | normal
+# normal -> plain "STARTUP" (database OPEN). This is the confirmed mode for
+# this landscape: the catsbp driver and datapatch both run against an OPEN
+# database on the PRIMARY. Valid values: normal | open | upgrade | restrict.
+# NOTE there is no "STARTUP NORMAL" command - the role emits a bare STARTUP
+# for normal/open. The standby is never opened: it is brought to MOUNT.
+oracle_catsbp_startup_mode: "normal"
+oracle_catsbp_manage_listener: true
+oracle_catsbp_update_oratab: true          # repoint /etc/oratab at the new home
+
+# Step 12: stop the DB + listener at the end of the catsbp phase and hand off
+# to sap_start.yml (owned by another team - imported by the playbook, never
+# edited here). Uses the same shutdown_db.yml as the step 2 shutdown.
+oracle_catsbp_final_stop: true
+
+# Instance states accepted on a dr/standby host after patching. The standby is
+# MOUNTED by step 7; a Data Guard configuration running Active Data Guard
+# reports READ ONLY WITH APPLY instead.
+oracle_postcheck_standby_ok_status:
+  - "MOUNTED"
+  - "READ ONLY"
+  - "READ ONLY WITH APPLY"
+
+# -- Out-of-place (OOP) patching ---------------------------------------------
+# The new home (/oracle/<SID>/<oracle_patch_version>) is a SEPARATE directory
+# from the running one, so instance configuration does not come with it. These
+# files are copied old-home -> new-home before the first startup; without them
+# STARTUP fails with ORA-01078 / no password file.
+oracle_catsbp_oop_copy_config: true
+oracle_catsbp_oop_dbs_patterns:
+  - "init*.ora"
+  - "spfile*.ora"
+  - "orapw*"
+# REMOVED: "*.dbf". The comment called it "legacy password/param leftovers",
+# which is wrong - .dbf is Oracle's DATAFILE extension. On an old install where
+# a datafile was created without an explicit path it would sit in
+# $ORACLE_HOME/dbs, and copying it into the new home would leave a stray
+# duplicate datafile on disk (and, if the DB were ever started against it, a
+# second uncoordinated copy of the tablespace). Instance configuration is
+# init*.ora / spfile*.ora / orapw* only.
+oracle_catsbp_oop_net_patterns:
+  - "listener.ora"
+  - "tnsnames.ora"
+  - "sqlnet.ora"
+  - "ldap.ora"
+# Carry the TDE wallet into the new home. Confirmed decision: a FULL recursive
+# copy of the wallet directory reported by v$encryption_wallet.WRL_PARAMETER,
+# and only when that directory physically sits inside the OLD ORACLE_HOME - a
+# wallet on independent storage is already reachable and must not be
+# duplicated. Runs on both primary and dr.
+oracle_catsbp_oop_copy_wallet: true
+
+# Re-render ~oracle/.dbenv*.sh/.csh against the new home after the switch.
+oracle_catsbp_update_dotenv: true
+# Assert the running instance binary really comes from the new home.
+oracle_catsbp_verify_running_home: true
+
+# Re-run behaviour and safety.
+oracle_catsbp_force: false                 # ignore the completion marker
+# NOTE: there is no best-effort recovery any more. The RESCUE block was
+# removed on request - a failure now aborts the play and leaves the database
+# exactly as it is (plain Ansible behaviour), so oracle_catsbp_rescue_startup
+# no longer exists.
+oracle_catsbp_cleanup_sql: true
+oracle_catsbp_min_free_gb: 10
+# Absolute floor for the invalid-object tolerance. Leave at 0 and let the
+# precheck baseline below do the work (review item H7).
+oracle_catsbp_max_invalid_objects: 0
+
+# -- Invalid-object baseline (review item H7) ---------------------------------
+# A hard 0 fails the post-patch assertion on ANY database that already had
+# invalid objects - mid-downtime, after catsbp has already run. The precheck
+# phase now records the pre-patch count on the host, and the catsbp/postcheck
+# assertions compare against THAT instead of against zero: the question they
+# answer becomes "did patching make it worse?", not "is this database perfect?".
+# Invalid objects are REPORTED, never fatal. Confirmed operational decision:
+# invalid objects are reviewed and recompiled by the DBA by hand, so a patch
+# run must not abort - mid-downtime - over a count. Set true only if you want
+# the assertion back.
+oracle_invalid_objects_fail: false
+
+oracle_use_invalid_baseline: true
+oracle_invalid_baseline_file: "{{ oracle_patch_log_dir }}/invalid_objects_baseline_{{ sap_sid | upper }}.txt"
+# How many NEW invalid objects are tolerated on top of the baseline.
+oracle_invalid_allowed_increase: 0
+
+# Timeouts (seconds) for the async shell tasks.
+oracle_catsbp_shutdown_timeout: 1800
+oracle_catsbp_startup_timeout: 1800
+oracle_catsbp_driver_timeout: 7200         # <NEW_HOME>/sapbundle/catsbp
+oracle_catsbp_datapatch_timeout: 7200
+oracle_catsbp_utlrp_timeout: 5400
+
+# REMOVED with catsbp.sql: oracle_catsbp_ignore_errors was the allow-list for
+# the catsbp.sql SPOOL-file error scan. The sapbundle/catsbp driver reports its
+# own overall status instead (see oracle_catsbp_incomplete_pattern), so the
+# spool scan and its exception list no longer exist.
+
+# -- Postcheck ----------------------------------------------------------------
+oracle_postcheck_run_healthcheck: true
+
+# -- Rollback (phase E / review item H1) --------------------------------------
+# Out-of-place patching leaves the previous ORACLE_HOME untouched, so a
+# rollback is a home switch rather than a restore. rollback_home.yml reads the
+# previous home out of the catsbp completion marker written by
+# oracle_run_catsbp.yml; set this to override that value explicitly.
+# oracle_rollback_target_home: "/oracle/QGA/19"
+
+# Deliberate safety gate: rollback_home.yml refuses to touch anything unless
+# this is passed as an extra var (-e oracle_rollback_confirm=true).
+oracle_rollback_confirm: false
+
+# After switching back, run datapatch from the PREVIOUS home. Oracle's
+# documented procedure: datapatch compares the SQL registry against the
+# binaries now in place and rolls the SBP/RU SQL back automatically. Switching
+# the home alone does NOT undo what datapatch applied to the data dictionary.
+oracle_rollback_run_datapatch: true
+oracle_rollback_run_utlrp: true
+
+# Re-render the oracle user's dotfiles against the previous home so the shell
+# environment follows the rollback.
+oracle_rollback_update_dotenv: true
+
+# Rename the catsbp completion marker instead of deleting it, so the patch can
+# be retried later and the history is preserved.
+oracle_rollback_keep_marker_backup: true
+
+# Timeouts (seconds) for the rollback shell tasks.
+oracle_rollback_shutdown_timeout: 1800
+oracle_rollback_startup_timeout: 1800
+oracle_rollback_datapatch_timeout: 7200
+
+# -- Logging ------------------------------------------------------------------
+# These three used to be duplicated in vars/oracle_patching_common.yml, which
+# (as a vars_files entry) silently shadowed them. The duplicates were removed
+# in step D; these are now the single definition and can be overridden from
+# inventory group_vars/host_vars.
+oracle_patch_log_dir: "{{ oracle_base_path }}/patch_logs"
+oracle_patch_fetch_logs: true
+# Absolute path on the CONTROLLER, kept identical to the value the removed
+# vars_files entry produced so the fetch destination does not move. Under AWX,
+# PWD is the project checkout directory. Override in group_vars for a fixed
+# central log archive, e.g. /var/log/oracle_patching.
+oracle_patch_fetch_dest: "{{ lookup('env', 'PWD') }}/patch_logs"

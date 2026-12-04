@@ -1,0 +1,10 @@
+SET HEADING OFF
+SET FEEDBACK OFF
+SET PAGESIZE 0
+SET LINESIZE 200
+SELECT 'DB_NAME:'||d.name||
+       '|DB_ROLE:'||d.database_role||
+       '|OPEN_MODE:'||d.open_mode||
+       '|INSTANCE_STATUS:'||i.status
+FROM v$database d, v$instance i;
+EXIT;

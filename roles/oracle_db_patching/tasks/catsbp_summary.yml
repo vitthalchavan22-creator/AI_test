@@ -1,0 +1,55 @@
+---
+# =============================================================================
+# roles/oracle_db_patching/tasks/catsbp_summary.yml
+# =============================================================================
+# Step 11 of the change request: the "Oracle CATSBP / datapatch - Summary" for
+# BOTH roles. dr hides exactly the same dba_registry / dba_registry_sqlpatch /
+# invalid-object detail it never collected in step 9 - those fields print as
+# n/a rather than blank, so "not applicable here" is distinguishable from
+# "the check failed".
+#
+# Defined once and included twice by oracle_run_catsbp.yml:
+#   - in the block, at position 11 (BEFORE the step 12 stop), which is the
+#     order the change request specifies;
+#   - in always:, but only when the block never got that far, so a failed run
+#     still produces a summary and a successful run does not print it twice.
+#
+# Sets oracle_catsbp_summary_shown so the always: include can skip itself.
+# =============================================================================
+
+- name: "CATSBP | Execution summary"
+  vars:
+    catsbp_driver_label: >-
+      {{ 'skipped (dr)' if database_role != 'primary'
+         else ('run' if (oracle_catsbp_run_driver | bool) else 'skipped') }}
+    catsbp_datapatch_label: >-
+      {{ 'skipped (dr)' if database_role != 'primary'
+         else ('run' if (oracle_catsbp_run_datapatch | bool) else 'skipped') }}
+  ansible.builtin.debug:
+    msg:
+      - "================================================"
+      - "  Oracle CATSBP / datapatch - Summary           "
+      - "================================================"
+      - "Host             : {{ inventory_hostname }}"
+      - "Database Role    : {{ database_role }} (sap_db_role={{ sap_db_role | default('not set') }})"
+      - "SID              : {{ oracle_catsbp_sid }}"
+      - "Oracle Version   : {{ oracle_catsbp_db_version | default(oracle_patch_version) }}"
+      - "Change Number    : {{ change_number }}"
+      - "ORACLE_HOME (new): {{ oracle_catsbp_home }}"
+      - "ORACLE_HOME (old): {{ oracle_catsbp_current_home | default('unknown') }}"
+      - "Running from     : {{ oracle_catsbp_running_home.stdout | default('n/a') | trim }}"
+      - "Startup mode     : {{ oracle_catsbp_db_status | default('unknown') }} (target {{ oracle_catsbp_target_state | default('unknown') }})"
+      - "DB sync status   : {{ oracle_catsbp_standby_status | default('n/a') | trim }}"
+      - "catsbp driver    : {{ catsbp_driver_label | trim }}"
+      - "datapatch        : {{ catsbp_datapatch_label | trim }}"
+      - "Invalid objects  : {{ oracle_catsbp_invalid_count | default('n/a') }}"
+      - "Invalid Comps    : {{ oracle_catsbp_bad_components | default('n/a') }}"
+      - "Wallet           : {{ oracle_wallet_summary | default('not checked') | trim }}"
+      - "Wallet Directory : {{ wallet_directory_path | default('n/a') | trim | default('n/a', true) }}"
+      - "Wallet Type      : {{ oracle_wallet_type | default('n/a') }}"
+      - "Logs on host     : {{ oracle_patch_log_dir }}"
+      - "================================================"
+
+- name: "CATSBP | Record that the summary has been shown"
+  ansible.builtin.set_fact:
+    oracle_catsbp_summary_shown: true

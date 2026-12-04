@@ -1,0 +1,42 @@
+############################################################
+# Task: Create directory for extracting SAP kernel archives
+############################################################
+- name: Create kernel extract directory
+  file:
+    path: "{{ kernel_extract_dir }}"     # Target directory where SAR files will be extracted
+    state: directory                    # Ensures directory exists (creates if missing)
+  
+  become: true                          # Enable privilege escalation
+  become_user: "{{ sap_adm_user }}"     # Execute as SAP admin user
+
+
+############################################################
+# Task: Extract SAR (SAP Archive) files
+############################################################
+- name: Extract SAR files
+  shell: |
+    source ~/.profile                   # Load SAP environment variables (required for SAPCAR)
+    SAPCAR -xvf {{ item.path }} -R {{ kernel_extract_dir }}
+    # -xvf: extract archive with verbose output
+    # -R: specify extraction directory
+
+  loop: "{{ sar_files.files }}"         # Iterate over all SAR files (expected from a previous find task)
+  
+  become: true
+  become_user: "{{ sap_adm_user }}"     # Run extraction as SAP admin user
+
+
+############################################################
+# Task: Copy extracted kernel files to SAP kernel directory
+############################################################
+- name: Copy kernel files
+  shell: |
+    source ~/.profile                   # Load SAP environment variables
+    
+    cp -rpf {{ kernel_extract_dir }}/* {{ sapmnt_kernel_dir }}/
+    # -r: recursive copy
+    # -p: preserve permissions, ownership, timestamps
+    # -f: force overwrite existing files
+    
+  become: true
+  become_user: "{{ sap_adm_user }}"     # Execute with SAP admin privileges

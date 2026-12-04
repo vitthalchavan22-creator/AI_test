@@ -1,0 +1,16 @@
+---
+- name: "Stop OEM Blackout: {{ blackout_name }}"
+  ansible.builtin.shell: "{{ oem_agent_home }}/bin/emctl stop blackout {{ blackout_name }}"
+  become: true
+  become_user: monora
+  environment:
+    ORACLE_HOME: "{{ oem_agent_home }}"
+  register: stop_bo
+  changed_when: stop_bo.rc == 0
+  failed_when:
+    - stop_bo.rc != 0
+    - "'error' in stop_bo.stdout | lower"
+
+- name: Show blackout stop output
+  ansible.builtin.debug:
+    msg: "{{ stop_bo.stdout_lines }}"

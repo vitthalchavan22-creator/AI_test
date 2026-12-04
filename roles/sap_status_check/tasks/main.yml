@@ -1,0 +1,9 @@
+---
+- name: Include detection
+  ansible.builtin.include_tasks: detect.yml
+
+- name: Get SAP status
+  ansible.builtin.include_tasks: get_status.yml
+
+- name: Evaluate SAP status
+  ansible.builtin.include_tasks: evaluate.yml

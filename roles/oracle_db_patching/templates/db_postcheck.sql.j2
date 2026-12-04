@@ -1,0 +1,83 @@
+-- ===========================================================================
+-- Rendered by roles/oracle_db_patching/tasks/db_postcheck.yml
+-- Read-only post-patch validation for SID {{ oracle_postcheck_sid }}.
+-- Emits KEY=VALUE lines for Ansible plus a human-readable spool file.
+--
+-- ROLE GATING (ground rule)
+--   postcheck_primary = true  -> full validation (primary)
+--   postcheck_primary = false -> dr/standby: instance + database + Data Guard
+--                                sync only. dba_registry,
+--                                dba_registry_sqlpatch and the invalid-object
+--                                breakdown are neither run nor displayed.
+-- ===========================================================================
+SET LINESIZE 300
+SET PAGESIZE 0
+SET FEEDBACK OFF
+SET HEADING OFF
+SET TRIMSPOOL ON
+SET VERIFY OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+CONNECT / AS SYSDBA
+
+-- Machine-readable block (parsed by Ansible - keep the KEY=VALUE format)
+{% include '_common_counters.sql.j2' %}
+{% if postcheck_primary | default(true) %}
+SELECT 'SAP_SCHEMA_OBJECTS=' || COUNT(*) FROM dba_objects
+ WHERE owner LIKE 'SAPSR3%' AND status = 'INVALID';
+{% endif %}
+
+SPOOL {{ postcheck_spool_file }}
+
+SET HEADING ON
+SET PAGESIZE 200
+
+PROMPT ==== instance / database ====
+SELECT instance_name, host_name, status, version_full, startup_time FROM v$instance;
+SELECT name, open_mode, database_role, log_mode, force_logging FROM v$database;
+{% if postcheck_primary | default(true) %}
+
+PROMPT ==== registry components ====
+SELECT comp_id, comp_name, version, status FROM dba_registry ORDER BY comp_id;
+
+PROMPT ==== sqlpatch history (last 10) ====
+SELECT * FROM (
+  SELECT action_time, patch_id, action, status, description
+    FROM dba_registry_sqlpatch
+   ORDER BY action_time DESC
+) WHERE ROWNUM <= 10;
+
+PROMPT ==== invalid objects ====
+SELECT owner, object_type, COUNT(*) AS cnt
+  FROM dba_objects
+ WHERE status = 'INVALID'
+ GROUP BY owner, object_type
+ ORDER BY cnt DESC;
+
+PROMPT ==== tablespace usage ====
+SELECT df.tablespace_name,
+       ROUND(SUM(df.bytes) / 1024 / 1024) AS mb_alloc,
+       ROUND(SUM(NVL(fs.bytes, 0)) / 1024 / 1024) AS mb_free
+  FROM dba_data_files df
+  LEFT JOIN (SELECT tablespace_name, file_id, SUM(bytes) AS bytes
+               FROM dba_free_space GROUP BY tablespace_name, file_id) fs
+    ON df.file_id = fs.file_id
+ GROUP BY df.tablespace_name
+ ORDER BY df.tablespace_name;
+
+PROMPT ==== SAP connectivity smoke test ====
+SELECT COUNT(*) AS sap_users FROM dba_users WHERE username LIKE 'SAPSR3%';
+{% else %}
+
+PROMPT ==== Data Guard sync (standby) ====
+SELECT 'APPLY_LAG='      || NVL((SELECT value FROM v$dataguard_stats WHERE name = 'apply lag'), 'N/A') ||
+       '|TRANSPORT_LAG=' || NVL((SELECT value FROM v$dataguard_stats WHERE name = 'transport lag'), 'N/A') ||
+       '|RECOVERY_MODE=' || NVL((SELECT recovery_mode FROM v$archive_dest_status WHERE dest_id = 2), 'N/A')
+  FROM dual;
+
+PROMPT ==== registry / sqlpatch / invalid objects ====
+PROMPT SKIPPED - dr host: data-dictionary checks are primary-only by design.
+{% endif %}
+
+SPOOL OFF
+EXIT 0

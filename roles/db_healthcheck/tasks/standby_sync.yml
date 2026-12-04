@@ -1,0 +1,27 @@
+---
+- name: Render standby gap/lag SQL
+  ansible.builtin.template:
+    src: standby_gap.sql.j2
+    dest: "/tmp/standby_gap_{{ oracle_sid }}.sql"
+    mode: "0640"
+  become: true
+  become_user: oracle
+
+- name: Query Data Guard apply/transport lag
+  ansible.builtin.shell: "sqlplus -s / as sysdba @/tmp/standby_gap_{{ oracle_sid }}.sql"
+  become: true
+  become_user: oracle
+  environment: "{{ oracle_env }}"
+  register: dg_lag
+  changed_when: false
+
+- name: Show Data Guard sync status
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }} [{{ oracle_sid }}] DG SYNC: {{ dg_lag.stdout | trim }}"
+
+- name: Remove temp SQL file
+  ansible.builtin.file:
+    path: "/tmp/standby_gap_{{ oracle_sid }}.sql"
+    state: absent
+  become: true
+  become_user: oracle

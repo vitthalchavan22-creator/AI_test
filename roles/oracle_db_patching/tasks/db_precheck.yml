@@ -1,0 +1,315 @@
+---
+# roles/oracle_db_patching/tasks/db_precheck.yml
+#
+# Everything in one file. Invoked as:
+#   - name: Run Oracle DB pre-checks
+#     ansible.builtin.include_role:
+#       name: oracle_db_patching
+#       tasks_from: db_precheck.yml
+#
+# REQUIRES gather_facts: true (or at least gather_subset: [min, env]) in the
+# calling play - this file uses ansible_hostname and ansible_env.PATH, both
+# of which are facts.
+#
+# REQUIRES `sap_sid` to be set by the caller - either via group_vars for
+# this host group, or via `vars: sap_sid: "{{ target_sid }}"` on the calling
+# play (see the fixed oracle_db_patching_playbook.yml). This role file never
+# sees `target_sid` directly - only `sap_sid`.
+#
+# db_healthcheck below is your existing role - this just calls it.
+#
+# Dotfile content lives in roles/oracle_db_patching/templates/*.j2 - edit
+# those to change what gets deployed, not this file.
+# SQL for the precheck lives in
+# roles/oracle_db_patching/templates/db_precheck.sql.j2 - same idea.
+#
+# Tunables now live in roles/oracle_db_patching/defaults/main.yml:
+#   oracle_version_dir          - ORACLE_HOME version subdir, default "19"
+#   oracle_precheck_min_free_gb - minimum free space required, default 20
+#   oracle_precheck_cleanup_sql - delete rendered SQL after running, default true
+#
+# ROLE GATING (ground rule)
+#   The precheck PHASE runs against both primary and dr hosts. Inside it, the
+#   db_healthcheck pre-task and the dba_registry / dba_registry_sqlpatch /
+#   invalid-objects / invalid-components / SQLPATCH_ERRORS checks are gated to
+#   database_role == 'primary'. dr never runs or displays those.
+#   The dotfiles, free-space and wallet checks run on BOTH roles.
+
+# ============================================================================
+# TASK 0 - role normalisation and shared context
+# ============================================================================
+# oracle_db_patching_playbook.yml PHASE 0 maps sap_db_role (primary/dr) onto
+# database_role (primary/standby) for every target host. This fallback keeps
+# the role usable when it is included from a play that did not do the mapping
+# (the same "read both conventions" rule db_healthcheck follows).
+- name: "PRECHECK | Normalise the database role for gating"
+  ansible.builtin.set_fact:
+    database_role: >-
+      {{ 'standby'
+         if (sap_db_role | default('primary') | lower) in ['dr', 'standby']
+         else 'primary' }}
+  when: database_role is not defined
+
+- name: "PRECHECK | Resolve the precheck context"
+  ansible.builtin.set_fact:
+    oracle_precheck_sid: "{{ sap_sid | upper }}"
+    oracle_precheck_home: "{{ oracle_home_dir | default('/oracle/' + (sap_sid | upper) + '/' + (oracle_version_dir | default('121'))) }}"
+    # Unchanged from the original implementation - the rendered SQL and its
+    # captured output stay in /tmp; only the paths are hoisted into facts so
+    # the summary at the bottom can reference them outside the block.
+    oracle_precheck_sql_path: "/tmp/oracle_db_precheck_{{ sap_sid | upper }}_{{ inventory_hostname }}.sql"
+    precheck_log: "/tmp/oracle_db_precheck_{{ sap_sid | upper }}_{{ inventory_hostname }}.log"
+    # Defaults so the summary renders identically on dr, where the
+    # data-dictionary checks below are deliberately never executed.
+    oracle_precheck_version: "n/a"
+    oracle_precheck_status: "n/a"
+    oracle_precheck_invalid: "n/a"
+    oracle_precheck_bad_comp: "n/a"
+
+- name: "PRECHECK | Build the sqlplus environment"
+  ansible.builtin.set_fact:
+    oracle_precheck_env:
+      ORACLE_SID: "{{ oracle_precheck_sid }}"
+      ORACLE_HOME: "{{ oracle_precheck_home }}"
+      PATH: "{{ oracle_precheck_home }}/bin:{{ ansible_env.PATH }}"
+
+# M3: shared with the catsbp / postcheck phases. Needed on BOTH roles here:
+# the wallet check below renders its temporary SQL into this directory.
+- name: "PRECHECK | Ensure the patch log directory exists"
+  ansible.builtin.include_tasks: prepare_logdir.yml
+
+# ============================================================================
+# TASK 1 - home dotfiles: keep existing (force: false) -> else render from
+#          roles/oracle_db_patching/templates/*.j2
+# ============================================================================
+- name: "Ensure oracle home dotfiles (.cshrc/.login/.profile/.dbenv*) exist"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    # RULE: never use `oracle_home` for the OS home directory. The shared
+    # environment discovery sets `oracle_home` to the ORACLE_HOME (e.g.
+    # /oracle/QGA/19); the oracle user's login directory is `oracle_user_home`.
+    # Mixing them writes the dotfiles inside ORACLE_HOME.
+    dest: "{{ (oracle_user_home | default('/home/' ~ (oracle_user | default('oracle')))) }}/{{ item.dest }}"
+    mode: "0644"
+    force: false
+  loop: "{{ oracle_home_files }}"
+  loop_control:
+    label: "{{ item.dest }}"
+  vars:
+    oracle_home_files:
+      - { src: "cshrc.j2", dest: ".cshrc" }
+      - { src: "login.j2", dest: ".login" }
+      - { src: "profile.j2", dest: ".profile" }
+      - { src: "dbenv.csh.j2", dest: ".dbenv.csh" }
+      - { src: "dbenv.sh.j2", dest: ".dbenv.sh" }
+      - { src: "dbenv.csh.j2", dest: ".dbenv_{{ ansible_hostname | upper }}.csh" }
+      - { src: "dbenv.sh.j2", dest: ".dbenv_{{ ansible_hostname | upper }}.sh" }
+  # NOTE: the two host-suffixed entries above (.dbenv_<HOST>.csh/.sh) are
+  # rendered, but cshrc.j2/login.j2/profile.j2 only ever source the plain
+  # .dbenv.csh/.dbenv.sh - nothing sources the host-suffixed versions. If
+  # these are meant to support a multi-node/RAC layout, the rc templates
+  # need to prefer the host-suffixed file when it exists. If not, consider
+  # dropping these two loop entries.
+- name: Fix ownership of oraInventory directory and all files
+  become: true
+  become_user: root
+  ansible.builtin.command:
+    cmd: chown -R oracle:oinstall /oracle/oraInventory
+  
+# ============================================================================
+# TASK 2 - /oracle/<SID> must have more than oracle_precheck_min_free_gb free
+# ============================================================================
+- name: "Check free space on /oracle/{{ sap_sid | upper }}"
+  ansible.builtin.shell: |
+    set -o pipefail
+    df -Pk /oracle/{{ sap_sid | upper }} | awk 'NR==2 {print $4}'
+  args:
+    executable: /bin/bash
+  changed_when: false
+  # H6: read-only, so let it run for real under --check - the free-space
+  # assertion below is then a genuine dry-run check rather than a skip.
+  check_mode: false
+  register: oracle_mount_free_kb
+
+- name: "Assert /oracle/{{ sap_sid | upper }} has more than {{ oracle_precheck_min_free_gb | default(20) }}GB free"
+  ansible.builtin.assert:
+    that:
+      - (oracle_mount_free_kb.stdout | trim | int) > ((oracle_precheck_min_free_gb | default(20)) * 1024 * 1024)
+    fail_msg: >-
+      /oracle/{{ sap_sid | upper }} has only
+      {{ ((oracle_mount_free_kb.stdout | trim | int) / 1024 / 1024) | round(1) }} GB
+      free (need more than {{ oracle_precheck_min_free_gb | default(20) }}GB) on {{ inventory_hostname }}.
+    success_msg: >-
+      /oracle/{{ sap_sid | upper }} has
+      {{ ((oracle_mount_free_kb.stdout | trim | int) / 1024 / 1024) | round(1) }} GB
+      free - OK.
+
+# ============================================================================
+# HEALTHCHECK PRE-TASK - your existing db_healthcheck role, run before the
+# oracle DB SQL precheck below.
+# PRIMARY ONLY (confirmed): dr does not run the healthcheck, and its summary
+# reports the standby line as not collected rather than inventing a value.
+# ============================================================================
+- name: "Healthcheck pre-task (db_healthcheck role)"
+  ansible.builtin.include_role:
+    name: db_healthcheck
+  when: database_role == 'primary'
+
+# ============================================================================
+# TASK 2b - Oracle encryption wallet (BOTH primary and dr)
+# ============================================================================
+# v$encryption_wallet is a fixed view, so this is safe on a MOUNTED standby.
+# The out-of-place home switch has to carry the wallet into the new home on
+# both roles, which is why this is deliberately not primary-gated.
+- name: "PRECHECK | Check the Oracle encryption wallet"
+  ansible.builtin.include_tasks: db_wallet.yml
+  vars:
+    oracle_wallet_env: "{{ oracle_precheck_env }}"
+
+# ============================================================================
+# TASK 3 - oracle DB precheck (sqlplus / as sysdba) - PRIMARY ONLY
+# SQL lives in templates/db_precheck.sql.j2, rendered per-run and executed
+# with @. RULE: any sqlplus step whose script uses WHENEVER SQLERROR EXIT
+# SQL.SQLCODE must sit in block/rescue/always - otherwise a SQL error skips
+# both the log capture and the temp-file cleanup, leaving nothing to debug.
+# ============================================================================
+- name: "Oracle DB precheck (instance / registry / invalid objects / patch history)"
+  become: true
+  become_user: "{{ oracle_user | default('oracle') }}"
+  when: database_role == 'primary'
+  vars:
+    oracle_precheck_log_path: "{{ precheck_log }}"
+    oracle_home_effective: "{{ oracle_precheck_home }}"
+  block:
+    - name: "Render oracle DB precheck SQL script"
+      ansible.builtin.template:
+        src: "db_precheck.sql.j2"
+        dest: "{{ oracle_precheck_sql_path }}"
+        mode: "0640"
+      vars:
+        # Stated explicitly at the call site, like the catsbp and postcheck
+        # renders, so the primary-only gating cannot drift if the block
+        # condition above is ever loosened.
+        counters_include_dictionary: "{{ database_role == 'primary' }}"
+
+    - name: "Run oracle DB precheck SQL"
+      ansible.builtin.shell: |
+        set -o pipefail
+        sqlplus -s / as sysdba @{{ oracle_precheck_sql_path }}
+      args:
+        executable: /bin/bash
+      environment: "{{ oracle_precheck_env }}"
+      changed_when: false
+      register: oracle_db_precheck_result
+      # H6: depends on the rendered temp SQL file, which --check does not
+      # create. Skipping keeps check mode honest instead of failing on a
+      # missing file.
+      when: not ansible_check_mode
+
+    # Same KEY=VALUE contract the catsbp and postcheck phases parse
+    # (_common_counters.sql.j2). Primary only - dr never produces these.
+    - name: "PRECHECK | Parse the precheck counters"
+      ansible.builtin.set_fact:
+        oracle_precheck_status: >-
+          {{ (oracle_db_precheck_result.stdout | regex_search('DB_STATUS=(\S+)', '\1')
+              | default([], true) | first) | default('unknown', true) }}
+        oracle_precheck_version: >-
+          {{ (oracle_db_precheck_result.stdout | regex_search('DB_VERSION=(\S+)', '\1')
+              | default([], true) | first) | default('unknown', true) }}
+        oracle_precheck_invalid: >-
+          {{ (oracle_db_precheck_result.stdout | regex_search('INVALID_OBJECTS=([0-9]+)', '\1')
+              | default([], true) | first) | default('n/a', true) }}
+        oracle_precheck_bad_comp: >-
+          {{ (oracle_db_precheck_result.stdout | regex_search('INVALID_COMPONENTS=([0-9]+)', '\1')
+              | default([], true) | first) | default('n/a', true) }}
+      when:
+        - not ansible_check_mode
+        - oracle_db_precheck_result is defined
+        - oracle_db_precheck_result.stdout is defined
+
+    # H7: record the pre-patch invalid-object count on the host. The catsbp and
+    # postcheck phases compare against this instead of against a hardcoded 0,
+    # so a database that already carried invalid objects does not fail its
+    # post-patch assertion mid-downtime for a pre-existing condition.
+    - name: "Record the pre-patch invalid-object baseline"
+      ansible.builtin.copy:
+        content: |
+          # Pre-patch baseline captured by oracle_db_patching/db_precheck.yml
+          # host       : {{ inventory_hostname }}
+          # sid        : {{ sap_sid | upper }}
+          # captured   : {{ ansible_date_time.iso8601 | default('unknown') }}
+          INVALID_OBJECTS={{ (oracle_db_precheck_result.stdout
+                              | regex_search('INVALID_OBJECTS=([0-9]+)', '\1')
+                              | default([], true) | first) | default(0) }}
+        dest: "{{ oracle_invalid_baseline_file }}"
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: "0644"
+      when:
+        - oracle_use_invalid_baseline | bool
+        - oracle_db_precheck_result is defined
+        - oracle_db_precheck_result.stdout is defined
+
+  rescue:
+    - name: "Re-raise precheck failure (cleanup/log capture still runs via always:)"
+      ansible.builtin.fail:
+        msg: >-
+          Oracle DB precheck SQL failed on {{ inventory_hostname }}. See
+          {{ precheck_log }} for captured output.
+
+  always:
+    - name: "Save oracle DB precheck output to a log file"
+      ansible.builtin.copy:
+        content: "{{ oracle_db_precheck_result.stdout | default('') }}\n{{ oracle_db_precheck_result.stderr | default('') }}"
+        dest: "{{ precheck_log }}"
+        mode: "0640"
+      when: oracle_db_precheck_result is defined
+
+    - name: "Remove rendered oracle DB precheck SQL script"
+      ansible.builtin.file:
+        path: "{{ oracle_precheck_sql_path }}"
+        state: absent
+      when: oracle_precheck_cleanup_sql | default(true)
+
+    - name: "Show oracle DB precheck output"
+      ansible.builtin.debug:
+        var: oracle_db_precheck_result.stdout_lines
+      when: oracle_db_precheck_result is defined
+
+# ============================================================================
+# TASK 4 - PRECHECK | Summary (both roles)
+# ============================================================================
+# dr shows the same frame, with the primary-only counters reported as n/a
+# rather than silently blank, so an operator can tell "not applicable here"
+# apart from "the check failed".
+- name: "PRECHECK | Summary"
+  vars:
+    # Confirmed decision: db_healthcheck is primary-gated, and the dr summary
+    # simply reports n/a for this line rather than inventing a value.
+    # db_healthcheck is primary-gated (confirmed decision), and inside that role
+    # the Data Guard lag check only runs on a standby - so no Data Guard figure
+    # is produced during the precheck on either role. The line therefore reports
+    # n/a honestly instead of pointing at output that does not exist. Data Guard
+    # sync is reported by the catsbp verification (step 9) and the postcheck.
+    oracle_precheck_standby_line: "n/a (Data Guard sync is reported by the catsbp and postcheck phases)"
+  ansible.builtin.debug:
+    msg:
+      - "================================================"
+      - "  Oracle Pre-Patch Validation - Summary         "
+      - "================================================"
+      - "Host             : {{ inventory_hostname }}"
+      - "Database Role    : {{ database_role }} (sap_db_role={{ sap_db_role | default('not set') }})"
+      - "SID              : {{ oracle_precheck_sid }}"
+      - "Expected Version : {{ oracle_patch_version }}"
+      - "Running Version  : {{ oracle_precheck_version | default('unknown') }}"
+      - "DB Status        : {{ oracle_precheck_status | default('unknown') }}"
+      - "DB standby status: {{ oracle_precheck_standby_line }}"
+      - "Invalid Objects  : {{ oracle_precheck_invalid | default('n/a') }}"
+      - "Invalid Comps    : {{ oracle_precheck_bad_comp | default('n/a') }}"
+      - "Wallet           : {{ oracle_wallet_summary | default('not checked') | trim }}"
+      - "Wallet Directory : {{ wallet_directory_path | default('n/a') | trim | default('n/a', true) }}"
+      - "Wallet Type      : {{ oracle_wallet_type | default('n/a') }}"
+      - "Log              : {{ precheck_log }}"
+      - "================================================"

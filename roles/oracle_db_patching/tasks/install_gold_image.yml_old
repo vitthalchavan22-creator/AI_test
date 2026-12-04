@@ -1,0 +1,414 @@
+# =============================================================================
+# Role      : oracle_db_patching
+# Tasks file: install_gold_image.yml
+# =============================================================================
+# Purpose:
+#   Installs the Oracle Gold Image (base release + target Release Update) for
+#   a given SAP SID, runs root.sh, and records a completion marker used for
+#   idempotency on subsequent runs.
+#
+# Invoked from oracle_db_patching_playbook.yml via:
+#   ansible.builtin.include_role:
+#     name: oracle_db_patching
+#     tasks_from: install_gold_image.yml
+#   when: patching_step == 'install_gold_image'
+#
+# Consumed Variables (provided by the calling play / playbook):
+#   sap_sid              : SAP SID                     (play var = target_sid)
+#   oracle_patch_version  : Target Oracle version, e.g. 19.21.0.0
+#   oracle_ru_patch_id    : Oracle RU / GIRU patch ID applied via -applyRU
+#
+# Idempotency:
+#   - Installation is skipped if a completion marker file already exists
+#     under the target ORACLE_HOME for this oracle_patch_version.
+#   - The parent /oracle/<SID> directory must already exist (provisioned by
+#     the base build / gold image server) - the play fails fast if not,
+#     using the same stat-and-fail pattern as the "Check staging directory"
+#     precheck task elsewhere in this playbook.
+#
+# Environment contract:
+#   1. Base install media is LINUX.X64_193000_db_home.zip (Oracle 19.3.0.0
+#      base release); oracle_ru_patch_id supplies the RU applied on top via
+#      -applyRU to reach oracle_patch_version. Set oracle_base_image_zip if a
+#      version-specific base zip is used instead.
+#   2. RUNINSTALLER rc 0 (success) and rc 1 (already-installed/warning) are
+#      both non-fatal, per the original failed_when. Only rc == 0 is treated
+#      as "a new install happened" and gates root.sh / the marker file, so a
+#      rc==1 run will not falsely mark itself complete.
+# =============================================================================
+
+# H9: oracle_base_image_zip and oracle_goldimage_marker used to be set here,
+# which made them unoverridable from inventory or the CLI. They are role
+# defaults now; only the two derived paths are computed per host.
+- name: Set Oracle Gold Image installation facts
+  ansible.builtin.set_fact:
+    oracle_home_path: "{{ oracle_target_home }}"
+    oracle_base_dir: "{{ oracle_base_path }}"
+
+- name: Check parent Oracle base directory exists
+  ansible.builtin.stat:
+    path: "{{ oracle_base_dir }}"
+  register: db_dir_exists
+  check_mode: false
+
+- name: Fail if parent Oracle base directory is missing
+  ansible.builtin.fail:
+    msg: >-
+      Expected base directory {{ oracle_base_dir }} does not exist.
+      This directory must be provisioned before Gold Image install can run.
+  when: not db_dir_exists.stat.exists
+
+# H9: the installer used to discover missing media by failing inside a 90
+# minute async shell. Stat the two paths first so a staging mistake is caught
+# in seconds with a message that names the file.
+- name: Check the Gold Image media is staged
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ oracle_runinstaller_bin }}"
+    - "{{ oracle_base_image_dir }}/{{ oracle_base_image_zip }}"
+    - "{{ oracle_stage_sbp_giru }}/{{ oracle_ru_patch_id }}"
+  register: gi_media
+  changed_when: false
+  check_mode: false
+
+- name: Fail when the Gold Image media is not staged
+  ansible.builtin.fail:
+    msg: >-
+      Gold Image media missing on {{ inventory_hostname }}:
+      {{ gi_media.results | rejectattr('stat.exists') | map(attribute='item') | list | join(', ') }}.
+      Check oracle_stage_root / oracle_base_image_zip / oracle_ru_patch_id.
+  when: gi_media.results | rejectattr('stat.exists') | list | length > 0
+
+- name: Check if Gold Image for {{ oracle_patch_version }} is already installed
+  ansible.builtin.stat:
+    path: "{{ oracle_base_dir }}/{{ oracle_goldimage_marker }}"
+  register: dbexist
+  check_mode: true
+
+- name: DB Server {{ oracle_patch_version }} Oracle Install Gold Image (Online)
+  ansible.builtin.shell: |
+    export IHRDBMS={{ oracle_home_path }}
+    export ORACLE_HOME=$IHRDBMS
+    export STAGE_SOFTWARE={{ oracle_stage_software }}
+    export STAGE_SBP_OPATCH={{ oracle_stage_sbp_opatch }}
+    export STAGE_SBP_GIRU={{ oracle_stage_sbp_giru }}
+    export STAGE_RUNINSTALLER={{ oracle_stage_runinstaller }}
+    export STAGE_SBP_GIRU_PATCHID={{ oracle_ru_patch_id }}
+    echo "STAGE_SBP_GIRU_PATCHID=$STAGE_SBP_GIRU_PATCHID"
+    export DB_SID={{ sap_sid | upper }}
+    export CV_ASSUME_DISTID={{ oracle_cv_assume_distid }}
+    echo "CV_ASSUME_DISTID=$CV_ASSUME_DISTID"
+    {{ oracle_runinstaller_bin }} -verbose \
+      -oracle_image {{ oracle_base_image_dir }}/{{ oracle_base_image_zip }} \
+      -applyRU $STAGE_SBP_GIRU/$STAGE_SBP_GIRU_PATCHID \
+      -opatchLocation $STAGE_SBP_OPATCH/OPatch \
+      -osgroup_dba {{ oracle_osgroup_dba }} \
+      -osgroup_oper {{ oracle_osgroup_oper }} \
+      -osgroup_backupdba {{ oracle_osgroup_backupdba }} \
+      -silent {{ '-ignorePrereqWarnings' if (oracle_goldimage_ignore_prereq_warnings | bool) else '' }} \
+      -ihrdbms $IHRDBMS \
+      -no_empty_dir_check \
+      -create_link no
+  register: db_install
+  failed_when:
+    - db_install.rc not in [0, 1]
+  changed_when:
+    - db_install.rc == 0
+ # async: "{{ oracle_goldimage_timeout | int }}"
+ # poll: 30
+  when:
+    - not ansible_check_mode
+    - not dbexist.stat.exists
+    - db_dir_exists.stat.exists
+
+# RULE: never test `<registered>.rc` directly when the producing task can be
+# skipped - a skipped result carries no `rc` key and the play dies with
+# "'dict object' has no attribute 'rc'" on the second, idempotent run.
+# Derive an explicit boolean fact instead.
+- name: Determine whether a new Gold Image install actually ran
+  ansible.builtin.set_fact:
+    oracle_goldimage_installed: >-
+      {{ (db_install is defined)
+         and (not (db_install.skipped | default(false)))
+         and ((db_install.rc | default(1)) == 0) }}
+
+- name: Run root.sh
+  ansible.builtin.shell: |
+    export IHRDBMS={{ oracle_home_path }}
+    export ORACLE_HOME=$IHRDBMS
+    export SBPFUSER=/usr/sbin/fuser
+    unset LD_LIBRARY_PATH
+    sh $IHRDBMS/root.sh
+  become: true
+  become_user: root
+  changed_when: true
+  when: oracle_goldimage_installed | bool
+
+- name: Create patch {{ oracle_patch_version }} successful marker file
+  ansible.builtin.copy:
+    dest: "{{ oracle_home_path }}/{{ oracle_goldimage_marker }}"
+    content: "DB Binary Installed Successfully - {{ ansible_date_time.date }} at {{ ansible_date_time.time }}"
+    mode: '0644'
+  when: oracle_goldimage_installed | bool
+
+- name: Check Gold Image installation completion status
+  ansible.builtin.stat:
+    path: "{{ oracle_home_path }}/{{ oracle_goldimage_marker }}"
+  register: dbexistnew
+  when: oracle_goldimage_installed | bool
+
+- name: Check current OPatch version
+  ansible.builtin.shell: |
+    set -o pipefail
+    {{ oracle_home_path }}/OPatch/opatch version | awk '/OPatch Version/ {print $3}'
+  args:
+    executable: /bin/bash
+  register: current_opatch_ver
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# =============================================================================
+# MOPATCH - stage and apply the SAP Bundle Patch MOPatch driver
+# =============================================================================
+# Version-agnostic by design: nothing here hardcodes SAP19P_2310. The staged
+# archive is discovered by glob, and both the archive filename and the
+# directory it unpacks into are derived from that one match, so a future
+# bundle drops in without a code change.
+#
+#   mopatch_archive_file -> SAP19P_2310.ZIP   (full filename)
+#   mopatch_archive_dir  -> SAP19P_2310       (same name, extension stripped)
+#
+# Runs against the NEW out-of-place home ({{ oracle_target_home }}), which is
+# not in use while the database still runs from the old home - that is what
+# makes this phase safe to run online.
+- name: "MOPATCH | Locate the SAP bundle archive in {{ oracle_stage_sbp_giru }}"
+  ansible.builtin.find:
+    paths: "{{ oracle_stage_sbp_giru }}"
+    patterns: "{{ oracle_mopatch_archive_glob }}"
+    file_type: file
+  register: mopatch_archive_find
+  changed_when: false
+  check_mode: false
+
+- name: "MOPATCH | Fail unless exactly one SAP bundle archive is staged in {{ oracle_stage_sbp_giru }}"
+  ansible.builtin.assert:
+    that:
+      - mopatch_archive_find.files | default([]) | length == 1
+    fail_msg: >-
+      Expected exactly ONE {{ oracle_mopatch_archive_glob }} in
+      {{ oracle_stage_sbp_giru }} on {{ inventory_hostname }}, found
+      {{ mopatch_archive_find.files | default([]) | length }}:
+      {{ mopatch_archive_find.files | default([]) | map(attribute='path') | map('basename') | list | join(', ') | default('none', true) }}.
+      Stage exactly one SAP bundle archive before running install_gold_image.
+    success_msg: >-
+      SAP bundle archive
+      {{ (mopatch_archive_find.files | default([{}]))[0].path | default('') | basename }} found.
+    quiet: true
+
+- name: "MOPATCH | Derive the archive file and directory names"
+  ansible.builtin.set_fact:
+    mopatch_archive_file: "{{ mopatch_archive_find.files[0].path | basename }}"
+    mopatch_archive_dir: "{{ mopatch_archive_find.files[0].path | basename | splitext | first }}"
+
+- name: "MOPATCH | Check the MOPatch completion marker for {{ mopatch_archive_dir }}"
+  ansible.builtin.stat:
+    path: "{{ oracle_home_path }}/mopatchFinished_{{ mopatch_archive_dir }}.dat"
+  register: mopatch_marker
+  changed_when: false
+  check_mode: false
+
+- name: "MOPATCH | Report an already-staged bundle and skip"
+  ansible.builtin.debug:
+    msg: >-
+      MOPatch bundle {{ mopatch_archive_dir }} is already staged and applied on
+      {{ inventory_hostname }}
+      ({{ oracle_home_path }}/mopatchFinished_{{ mopatch_archive_dir }}.dat exists).
+      Pass -e oracle_mopatch_force=true to re-run.
+  when:
+    - mopatch_marker.stat.exists
+    - not (oracle_mopatch_force | bool)
+
+# Confirmed decision: idempotent. Without the marker gate a second run would
+# move the freshly installed MOPatch directory into the -pre- backup name and
+# then fail on the missing source, so re-running would break a good home.
+- name: "MOPATCH | Stage and apply {{ mopatch_archive_dir }}"
+  when:
+    - not ansible_check_mode
+    - (not mopatch_marker.stat.exists) or (oracle_mopatch_force | bool)
+  block:
+    - name: "MOPATCH | Unzip the MOPatch driver out of {{ mopatch_archive_file }}"
+      ansible.builtin.shell: |
+        set -o pipefail
+        export IHRDBMS={{ oracle_home_path }}
+        cd {{ oracle_stage_sbp_giru | quote }}
+        # -o (overwrite) is required: without it a re-run, or a retry after a
+        # failure between this task and the move below, hits the interactive
+        # replace prompt from unzip, which has no tty under Ansible.
+        unzip -o -qd $IHRDBMS/sapbundle {{ mopatch_archive_file }} '{{ mopatch_archive_dir }}/MOPatch/*'
+      args:
+        executable: /bin/bash
+      register: mopatch_unzip
+      changed_when: mopatch_unzip.rc == 0
+
+    - name: "MOPATCH | Back up any existing MOPatch directory and move the new one into place"
+      ansible.builtin.shell: |
+        set -o pipefail
+        export IHRDBMS={{ oracle_home_path }}
+        if [ -d "$IHRDBMS/MOPatch" ]; then
+          bkp="$IHRDBMS/MOPatch-pre-{{ mopatch_archive_dir }}"
+          if [ -e "$bkp" ]; then
+            bkp="${bkp}-{{ ansible_date_time.iso8601_basic_short }}"
+          fi
+          mv "$IHRDBMS/MOPatch" "$bkp"
+          echo "BACKED_UP_TO=$bkp"
+        else
+          echo "BACKED_UP_TO=none (no existing MOPatch directory)"
+        fi
+        mv "$IHRDBMS/sapbundle/{{ mopatch_archive_dir }}/MOPatch" "$IHRDBMS/MOPatch"
+        echo "MOPATCH_IN_PLACE=$IHRDBMS/MOPatch"
+      args:
+        executable: /bin/bash
+      register: mopatch_move
+      changed_when: mopatch_move.rc == 0
+
+    - name: "MOPATCH | Show the MOPatch staging result"
+      ansible.builtin.debug:
+        var: mopatch_move.stdout_lines
+
+    # The oracle binary in the NEW home must not be held by anything before we
+    # touch the home. During this ONLINE phase the database is still running
+    # from the OLD home, so a hit here means something is genuinely using the
+    # new home and patching it would corrupt a live process.
+    # Must run as root: an unprivileged fuser only reports the caller's own
+    # processes, so a root- or grid-owned process holding the binary would go
+    # undetected - which is exactly what this check exists to catch. rc 127
+    # (fuser not on PATH; it lives in /sbin) is reported rather than masked.
+    - name: "MOPATCH | Check for open handles on the oracle binary"
+      ansible.builtin.shell: |
+        set -o pipefail
+        if command -v fuser >/dev/null 2>&1; then
+          FUSER=$(command -v fuser)
+        elif [ -x /sbin/fuser ]; then
+          FUSER=/sbin/fuser
+        else
+          echo "FUSER_NOT_FOUND"
+          exit 127
+        fi
+        "$FUSER" {{ oracle_home_path }}/bin/oracle 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      become: true
+      become_user: root
+      register: mopatch_fuser
+      changed_when: false
+      failed_when: false
+
+    - name: "MOPATCH | Fail when the oracle binary in the new home is in use"
+      ansible.builtin.assert:
+        that:
+          - mopatch_fuser.rc != 127
+          - mopatch_fuser.stdout | trim | length == 0
+        fail_msg: >-
+          {{ 'fuser is not installed on ' ~ inventory_hostname ~ ' (psmisc) - the
+          open-handle check could not run. Install it or set
+          oracle_mopatch_force=true only after checking by hand.'
+          if mopatch_fuser.rc == 127 else '' }}
+          {{ oracle_home_path }}/bin/oracle is held by PID(s)
+          '{{ mopatch_fuser.stdout | trim }}' on {{ inventory_hostname }}.
+          The new ORACLE_HOME must be idle before MOPatch is applied - stop
+          whatever is running from it and re-run.
+        success_msg: "No open handles on {{ oracle_home_path }}/bin/oracle."
+        quiet: true
+
+    - name: "MOPATCH | Record the oradism state before moving it aside"
+      ansible.builtin.stat:
+        path: "{{ oracle_home_path }}/bin/oradism"
+      become: true
+      become_user: root
+      register: oradism_before
+      changed_when: false
+
+    # oradism is root-owned and setuid; SAP's procedure moves it aside before
+    # the bundle is applied and restores ownership/permissions afterwards (see
+    # oracle_run_catsbp.yml step 6). Escalation style matches the rest of the
+    # role (root.sh here, /etc/oratab in oracle_run_catsbp.yml): become_user
+    # root, not a literal `su root -c`.
+    - name: "MOPATCH | Move oradism aside as root"
+      ansible.builtin.shell: |
+        set -o pipefail
+        mv {{ oracle_home_path }}/bin/oradism \
+           {{ oracle_home_path }}/bin/oradism_bkp{{ ansible_date_time.iso8601_basic_short }}
+        ls -al {{ oracle_home_path }}/bin/oradism* 2>&1 || true
+      args:
+        executable: /bin/bash
+      become: true
+      become_user: root
+      register: oradism_move
+      changed_when: oradism_move.rc == 0
+      # RULE: never gate on the English text of an ls error - under a non-C
+      # LANG the message differs and the mv would run against a missing file.
+      when: oradism_before.stat.exists | default(false)
+
+    - name: "MOPATCH | Show the oradism state after the move"
+      vars:
+        oradism_before_label: >-
+          {{ ('present, mode ' ~ (oradism_before.stat.mode | default('unknown')))
+             if (oradism_before.stat.exists | default(false))
+             else 'absent - already moved aside' }}
+      ansible.builtin.debug:
+        msg:
+          - "before : {{ oradism_before_label }}"
+          - "after  : {{ oradism_move.stdout_lines | default(['skipped - oradism was already moved aside']) }}"
+
+    - name: "MOPATCH | Apply the bundle with mopatch.sh"
+      ansible.builtin.shell: |
+        set -o pipefail
+        export IHRDBMS={{ oracle_home_path }}
+        cd {{ oracle_stage_sbp_giru | quote }}
+        env ORACLE_HOME=$IHRDBMS $IHRDBMS/MOPatch/mopatch.sh -v -s {{ mopatch_archive_file }}
+      args:
+        executable: /bin/bash
+      register: mopatch_apply
+      changed_when: mopatch_apply.rc == 0
+      async: "{{ oracle_mopatch_timeout | int }}"
+      poll: 30
+
+    - name: "MOPATCH | Write the MOPatch completion marker"
+      ansible.builtin.copy:
+        dest: "{{ oracle_home_path }}/mopatchFinished_{{ mopatch_archive_dir }}.dat"
+        content: |
+          MOPatch applied successfully
+          sid            : {{ sap_sid | upper }}
+          version        : {{ oracle_patch_version }}
+          archive        : {{ mopatch_archive_file }}
+          bundle_dir     : {{ mopatch_archive_dir }}
+          oracle_home    : {{ oracle_home_path }}
+          completed_at   : {{ ansible_date_time.iso8601 }}
+        owner: "{{ oracle_user | default('oracle') }}"
+        group: "{{ oracle_dba_group | default('dba') }}"
+        mode: "0644"
+
+- name: Display Gold Image installation summary
+  vars:
+    mopatch_applied_label: >-
+      {{ 'this run'
+         if (mopatch_apply is defined and not (mopatch_apply.skipped | default(false)))
+         else 'already staged (marker present)' }}
+  ansible.builtin.debug:
+    msg:
+      - "================================================"
+      - "  Oracle Gold Image Install - Execution Summary  "
+      - "================================================"
+      - "SAP SID          : {{ sap_sid | upper }}"
+      - "Oracle Version   : {{ oracle_patch_version }}"
+      - "RU Patch ID      : {{ oracle_ru_patch_id }}"
+      - "ORACLE_HOME      : {{ oracle_home_path }}"
+      - "New Install Run  : {{ oracle_goldimage_installed | bool }}"
+      - "Marker Present   : {{ dbexistnew.stat.exists | default(dbexist.stat.exists) }}"
+      - "Current OPatch   : {{ current_opatch_ver.stdout | default('N/A') }}"
+      - "MOPatch Archive  : {{ mopatch_archive_file | default('n/a') }}"
+      - "MOPatch Bundle   : {{ mopatch_archive_dir | default('n/a') }}"
+      - "MOPatch Applied  : {{ mopatch_applied_label }}"
+      - "================================================"

@@ -1,0 +1,12 @@
+# Master orchestration file for SAP kernel upgrade workflow
+# This file sequentially imports all required task files
+# Step 1: Perform pre-check validations before upgrade
+- import_tasks: precheck.yml
+# Step 2: Backup existing SAP kernel
+- import_tasks: backup.yml
+# Step 3: Deploy new kernel files
+- import_tasks: deploy.yml
+# Step 4: Set correct permissions on deployed files
+- import_tasks: permissions.yml
+# Step 5: Verify installed kernel version
+- import_tasks: version_check.yml

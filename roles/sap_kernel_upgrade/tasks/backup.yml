@@ -1,0 +1,18 @@
+# Task: Generate a timestamp string for uniquely naming the backup directory
+- name: Generate timestamp
+  shell: date +%Y%m%d_%H%M%S   # Format: YYYYMMDD_HHMMSS
+  register: ts                 # Store output in variable 'ts'
+  changed_when: false          # This task does not modify system state
+
+# Task: Backup SAP kernel directory with timestamp suffix
+- name: Backup existing kernel with timestamp
+  shell: |
+    cp -rp {{ sapmnt_kernel_dir }} {{ sapmnt_kernel_dir }}_backup_{{ ts.stdout }}
+    # -r: recursive copy
+    # -p: preserve permissions, ownership, timestamps
+  args:
+    creates: "{{ sapmnt_kernel_dir }}_backup_{{ ts.stdout }}"
+    # Prevents running the task if backup already exists (idempotency safeguard)
+
+  become: true                           # Elevate privileges
+  become_user: "{{ sap_adm_user }}"      # Switch to SAP admin user

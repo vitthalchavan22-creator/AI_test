@@ -1,0 +1,71 @@
+############################################################
+# Task: Capture kernel version AFTER upgrade
+############################################################
+#- name: Capture AFTER version
+#  shell: |
+#    source ~/.profile   # Load SAP environment variables
+#
+#    # Choose correct binary depending on system type
+#    {{
+#      sapmnt_kernel_dir + '/disp+work -version'
+#      if not is_webdisp
+#      else sapmnt_kernel_dir + '/sapwebdisp -v'
+#    }}
+#
+#  register: kernel_after          # Store post-upgrade kernel version
+#  changed_when: false             # Read-only operation
+#
+#  become: true
+#  become_user: "{{ sap_adm_user }}"
+
+- name: Capture AFTER version for ABAP
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/disp+work -version'
+    }}
+  register: kernel_after
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "abap"
+
+- name: Get java central kernel version
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/jstart -version'
+    }}
+  register: kernel_after
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "java"
+
+- name: Get WD central kernel version
+  shell: |
+    source ~/.profile                 # Load SAP environment
+    {{
+      sapmnt_kernel_dir + '/sapwebdisp -v'
+    }}
+  register: kernel_after
+  changed_when: false
+  become: true
+  become_user: "{{ sap_adm_user }}"
+  when:
+    - sap_system_type is defined
+    - sap_system_type == "wd"
+
+############################################################
+# Task: Display upgrade result (before vs after)
+############################################################
+- name: Show kernel upgrade result
+  debug:
+    msg:
+      - "KERNEL UPGRADE RESULT"
+      - "BEFORE: {{ kernel_before.stdout | default('NOT CAPTURED') }}"   # Captured in precheck.yml
+      - "AFTER : {{ kernel_after.stdout | default('NOT CAPTURED') }}"    # Captured above

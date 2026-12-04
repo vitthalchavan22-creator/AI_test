@@ -1,0 +1,38 @@
+-- ===========================================================================
+-- roles/oracle_db_patching/templates/_common_counters.sql.j2
+-- ===========================================================================
+-- M3 (deduplication): these five KEY=VALUE selects were duplicated between
+-- catsbp_verify.sql.j2 and db_postcheck.sql.j2. Both Ansible task files parse
+-- the output with the same regexes, so the queries must stay identical - which
+-- is only guaranteed if they exist once.
+--
+-- Included from the parent template with:
+--     {% raw %}{% include '_common_counters.sql.j2' %}{% endraw %}
+--
+-- Contract (do not reformat - Ansible parses these with regex_search):
+--   DB_STATUS          -> OPEN | MOUNTED | ...
+--   DB_VERSION         -> v$instance.version_full
+--   INVALID_OBJECTS    -> count           (data-dictionary, primary only)
+--   INVALID_COMPONENTS -> count           (data-dictionary, primary only)
+--   SQLPATCH_ERRORS    -> count           (data-dictionary, primary only)
+-- The key names are written WITHOUT the "=" above on purpose: if anyone adds
+-- SET ECHO ON for debugging, echoed comment lines must not be mistaken for
+-- result rows by the regex_search parsers in the calling tasks.
+--
+-- ROLE GATING (ground rule: dr/standby never runs the data-dictionary checks)
+--   counters_include_dictionary = true  -> emit all five keys   (primary)
+--   counters_include_dictionary = false -> emit the two v$ keys (standby)
+-- A MOUNTED standby cannot read dba_objects / dba_registry /
+-- dba_registry_sqlpatch at all (ORA-01219), so on dr these are not merely
+-- hidden from the summary - they are never executed. DB_STATUS and DB_VERSION
+-- come from v$instance, which is available in MOUNT, so they stay for both.
+-- ===========================================================================
+SELECT 'DB_STATUS=' || status FROM v$instance;
+SELECT 'DB_VERSION=' || version_full FROM v$instance;
+{% if counters_include_dictionary | default(true) %}
+SELECT 'INVALID_OBJECTS=' || COUNT(*) FROM dba_objects WHERE status = 'INVALID';
+SELECT 'INVALID_COMPONENTS=' || COUNT(*) FROM dba_registry
+ WHERE status NOT IN ('VALID', 'OPTION OFF');
+SELECT 'SQLPATCH_ERRORS=' || COUNT(*) FROM dba_registry_sqlpatch
+ WHERE status <> 'SUCCESS';
+{% endif %}

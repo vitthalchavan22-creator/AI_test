@@ -1,0 +1,33 @@
+############################################################
+# Task: Discover SAP instance directories
+############################################################
+- name: Discover instance directories
+  find:
+    paths: "/usr/sap/{{ sap_sid_upper }}"   # Base directory for SAP system (SID in uppercase)
+    file_type: directory                   # Only search for directories
+    
+    # Patterns to match different SAP instance types:
+    patterns:
+      - "D[0-9][0-9]"        # Dialog instances (e.g., D00, D01)
+      - "DVEBMGS[0-9][0-9]"  # Central instance (older naming convention)
+      - "ASCS[0-9][0-9]"     # ABAP Central Services
+      - "SCS[0-9][0-9]"      # SAP Central Services (Java)
+      - "J[0-9][0-9]"        # Java instance
+      - "W[0-9][0-9]"        # Web Dispatcher instance
+
+  register: instance_dirs     # Store discovered directories for further processing
+
+
+############################################################
+# Task: Validate each discovered SAP instance
+############################################################
+- name: Validate each instance
+  include_tasks: validate_single_instance.yml
+  # Dynamically includes validation logic for each instance
+
+  loop: "{{ instance_dirs.files | map(attribute='path') | list }}"
+  # Extract only directory paths and iterate over each instance
+
+  loop_control:
+    loop_var: inst_dir
+    # Use custom loop variable name for clarity inside included task

@@ -1,0 +1,10 @@
+---
+ansible_user: SA-JX2-ERP-SAPAWX
+ansible_become: true
+ansible_become_method: sudo
+sap_org_environment: prod
+sap_control_use_sap_system_facts: true
+sap_control_cleanipc: true
+sap_lifecycle_default_serial: 1
+sap_lifecycle_fail_fast: true
+sap_lifecycle_change_ticket_required: true

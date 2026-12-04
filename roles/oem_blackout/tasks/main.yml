@@ -1,0 +1,37 @@
+---
+# roles/oem_blackout
+# become_user: monora  (set at task level, NOT globally, because other
+# roles in the same play need become_user: oracle)
+
+- name: Validate blackout_action
+  ansible.builtin.assert:
+    that:
+      - blackout_action | lower in ['start', 'stop']
+    fail_msg: "blackout_action must be 'start' or 'stop'. Got: {{ blackout_action }}"
+    quiet: true
+
+- name: Get current OEM blackout status
+  ansible.builtin.shell: "{{ oem_agent_home }}/bin/emctl status blackout"
+  become: true
+  become_user: monora
+  environment:
+    ORACLE_HOME: "{{ oem_agent_home }}"
+  register: bo_status
+  changed_when: false
+  failed_when: false
+
+- name: Show current blackout status
+  ansible.builtin.debug:
+    msg: "{{ bo_status.stdout_lines }}"
+
+- name: Start OEM blackout (skipped if already active)
+  ansible.builtin.include_tasks: start_blackout.yml
+  when:
+    - blackout_action | lower == 'start'
+    - blackout_name not in bo_status.stdout
+
+- name: Stop OEM blackout (skipped if not active)
+  ansible.builtin.include_tasks: stop_blackout.yml
+  when:
+    - blackout_action | lower == 'stop'
+    - blackout_name in bo_status.stdout

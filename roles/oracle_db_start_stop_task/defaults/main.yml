@@ -1,0 +1,154 @@
+---
+oracle_sid: "{{ sap_sid | upper }}"
+ORACLE_SID: "{{ oracle_sid | upper }}"
+# =============================================================================
+# roles/oracle_db_start_stop_task/defaults/main.yml
+# =============================================================================
+# Merged from:
+#   roles/db_listener_ctl/defaults/main.yml
+#   roles/oem_blackout/defaults/main.yml
+#   roles/oracle_env_facts/defaults/main.yml
+# Values are carried over unchanged unless a comment says otherwise.
+# =============================================================================
+
+# -- Entry point / action -----------------------------------------------------
+# 'start' or 'stop' - normally passed in as extra var 'db_action' from the AWX
+# survey. The default is deliberately an invalid value so a forgotten
+# db_action fails the assert in tasks/main.yml instead of silently acting.
+# (Carried over verbatim from db_listener_ctl.)
+db_action: "status"
+
+# -- OS identity --------------------------------------------------------------
+# The OS accounts the role escalates to. oracle_user owns the database and
+# the listener; oem_agent_user owns the OEM agent (emctl).
+oracle_user: "oracle"
+oem_agent_user: "monora"
+
+# -- Oracle environment (from oracle_env_facts) -------------------------------
+# oracle_env_facts asserted that database_role OR sap_db_role is defined.
+# Standalone (non Data Guard) SAP DB hosts are primaries; inventory
+# group_vars/host_vars still override these (defaults are lowest precedence).
+database_role: "primary"
+sap_db_role: "primary"
+
+# Profile sourced to discover ORACLE_HOME / ORACLE_SID / TNS_ADMIN.
+oracle_profile_path: "/home/oracle/.profile"
+
+# Re-run the environment discovery even when oracle_env is already set for
+# this host in this play. Normally false - see tasks/env_facts.yml.
+oracle_env_facts_force: false
+
+# -- Listener discovery (from db_listener_ctl) --------------------------------
+# Oracle home version marker used to select entries in /etc/oratab when
+# discovering listener.ora. db_listener_ctl documented this variable but never
+# defined it and hardcoded '19' in the shell - defining it here with the same
+# literal keeps behaviour identical and makes it overridable.
+oracle_version: "19"
+
+# Fail the play when listener discovery returns nothing. Default false keeps
+# the previous behaviour (skip quietly); the tasks now emit a visible warning
+# either way. Set true on hosts where a listener must always exist.
+oracle_require_listener: false
+
+# lsnrctl messages that are NOT failures even though lsnrctl exits non-zero.
+# Matched case-insensitively against stdout with `is search`.
+#   TNS-01106 - listener already started (start is a no-op)
+#   TNS-01101 - could not find listener name (stop has nothing to do)
+#   TNS-12541 - TNS:no listener (stop has nothing to do)
+oracle_listener_start_ok_messages:
+  - "TNS-01106"
+  - "already been started"
+oracle_listener_stop_ok_messages:
+  - "TNS-01101"
+  - "TNS-12541"
+  - "No listener"
+
+# Post-shutdown verification: how long to wait for PMON to disappear.
+# 30 x 10s = 5 minutes before the play fails loudly.
+oracle_shutdown_verify_retries: 30
+oracle_shutdown_verify_delay: 10
+
+# -- Pre-shutdown safety (phase E / review item M1) ---------------------------
+# Report active sessions, open transactions and running RMAN jobs before
+# shutting down. Read-only; costs one sqlplus round trip.
+oracle_stop_precheck_sessions: true
+# When true, refuse to shut down while non-background sessions or open
+# transactions exist. Default false = report only, preserving today's
+# behaviour of shutting down regardless.
+oracle_stop_abort_on_active_sessions: false
+
+# Hard ceiling for `shutdown immediate`. Without this the task blocks forever
+# when a session refuses to roll back - the play simply hangs mid-window.
+# 1800s = 30 minutes, then the task fails and the rescue path runs.
+oracle_shutdown_timeout: 1800
+
+# -- Failure handling (phase E / review item H2) ------------------------------
+# On failure, lift the OEM blackout automatically. Default false: a failed
+# maintenance normally SHOULD stay blacked out while somebody investigates,
+# and auto-lifting would flood OEM with alerts for a known-broken database.
+# The role always reports the blackout state and the exact emctl command.
+oracle_blackout_lift_on_failure: false
+
+# Collect diagnostics (pmon state, listener status, oratab entry, alert log
+# tail) when a start/stop fails.
+oracle_collect_diagnostics_on_failure: true
+oracle_alert_log_tail_lines: 60
+
+# Abort the whole DB action when the blackout step fails? NO by default.
+# Confirmed operational decision: the OEM agent being down must not stop a
+# database start/stop - suppressing monitoring is a nicety, keeping the
+# database on schedule is not. The run continues and prints a WARNING (it is
+# not truly silent: nobody should discover afterwards that monitoring was
+# never suppressed, or never restored).
+oem_blackout_fail_on_error: false
+
+# emctl messages that are NOT failures. Matched case-insensitively.
+#   "already"        - blackout already started / already stopped
+#   "does not exist" - nothing to stop
+oem_blackout_tolerated_stdout:
+  - "already"
+  - "does not exist"
+
+# -- Standby / Data Guard -----------------------------------------------------
+# start_DR_recovery is the canonical name read by tasks/start.yml;
+# start_standby_recovery is kept as a backwards-compatible alias for
+# inventories that already set it. Keep both in sync if you change the default.
+start_standby_recovery: false
+start_DR_recovery: "{{ start_standby_recovery | default(false) }}"
+
+# -- OEM blackout (from oem_blackout) -----------------------------------------
+# When true, the role brackets the DB operation with an OEM blackout:
+#   db_action=stop  -> blackout START before the shutdown
+#   db_action=start -> blackout STOP  after the startup
+# Default false preserves today's behaviour, where the blackout was driven by
+# separate plays in the calling playbook.
+manage_oem_blackout: false
+
+oem_agent_home: "/oem/agent13c/agent_inst"
+
+# 'start' or 'stop' - must be passed explicitly when calling the role in
+# blackout-only mode. Same safety pattern as db_action: a forgotten value
+# fails the assert instead of silently starting a blackout.
+blackout_action: "unset"
+
+# One blackout per host: a node-level blackout silences every target the agent
+# monitors on that node, which is what we want while the DB + listener bounce.
+blackout_name: "BO_{{ sap_sid | default(inventory_hostname) }}"
+
+# Self-expiry for the blackout, passed to `emctl start blackout` as -d.
+#
+# WHY: the real risk is not "we did not lift it on failure", it is "nobody
+# lifted it and there is no deadline" - a forgotten blackout leaves a
+# production database silently unmonitored. A duration bounds that worst case
+# even if the playbook is killed before any rescue path runs.
+#
+# EMPTY BY DEFAULT ON PURPOSE: the duration argument format differs between
+# agent releases (13c usually accepts HH:MM, some builds want DDD:HH:MM), and
+# since the failed_when on this task is now strict (review item H3), passing an
+# unsupported argument would fail the play. Verify on one host first:
+#
+#     sudo -u monora /oem/agent13c/agent_inst/bin/emctl start blackout --help
+#
+# then set the value below - "08:00" for an 8 hour ceiling on a typical SBP
+# window. Leave empty for the previous behaviour (indefinite blackout).
+oem_blackout_duration: ""

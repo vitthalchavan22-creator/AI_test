@@ -1,0 +1,30 @@
+SET LINESIZE 200
+SET PAGESIZE 100
+SET FEEDBACK OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+
+-- H7 + M3: the same KEY=VALUE counter block the catsbp and postcheck phases
+-- emit, so the precheck can record a pre-patch baseline the later phases
+-- compare against. Shared template - do not inline a second copy here.
+SET HEADING OFF
+{% include '_common_counters.sql.j2' %}
+SET HEADING ON
+
+PROMPT ==== instance ====
+select instance_name, host_name from v$instance;
+
+PROMPT ==== dba_registry ====
+select COMP_ID, comp_name, version, status from dba_registry order by COMP_ID;
+
+PROMPT ==== invalid objects ====
+select owner, object_type, count(*) from dba_objects where status = 'INVALID' group by owner, object_type order by owner;
+
+PROMPT ==== sqlpatch history ====
+SELECT * FROM (
+  SELECT action_time, patch_id, action, status, description
+    FROM dba_registry_sqlpatch
+   ORDER BY action_time DESC
+);
+
+
+EXIT
